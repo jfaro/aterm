@@ -16,6 +16,16 @@ pub fn log_path() -> PathBuf {
     socket_path().with_extension("log")
 }
 
+/// Path to the saved session (panes, folders), restored on server startup.
+/// Unlike the socket, this must survive a reboot, so it lives outside `/tmp`.
+/// `ATERM_SESSION_FILE` overrides the default, mainly for tests.
+pub fn session_path() -> PathBuf {
+    match std::env::var_os("ATERM_SESSION_FILE") {
+        Some(path) => PathBuf::from(path),
+        None => default_state_dir().join("session.json"),
+    }
+}
+
 /// Creates `dir` (if missing) readable only by the current user.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
@@ -30,4 +40,13 @@ fn default_runtime_dir() -> PathBuf {
     // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     PathBuf::from(format!("/tmp/aterm-{uid}"))
+}
+
+/// `$XDG_STATE_HOME/aterm`, or `~/.local/state/aterm` if unset.
+fn default_state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("XDG_STATE_HOME") {
+        return PathBuf::from(dir).join("aterm");
+    }
+    let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    home.join(".local/state/aterm")
 }

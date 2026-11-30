@@ -64,20 +64,21 @@ static RESIZE_HINTS: LazyLock<String> = LazyLock::new(|| {
 
 /// Sections of the help popup: a heading, then (keys, action) rows. Built from
 /// [`PREFIX_BINDINGS`] and [`RESIZE_BINDINGS`] so it can't drift from the actual keys.
-static HELP: LazyLock<Vec<(&'static str, Vec<(&'static str, &'static str)>)>> = LazyLock::new(|| {
-    let prefix_rows = PREFIX_BINDINGS
-        .iter()
-        .filter(|b| !b.help_keys.is_empty())
-        .map(|b| (b.help_keys, b.help_desc))
-        .collect();
-    let mut resize_rows: Vec<_> = RESIZE_BINDINGS
-        .iter()
-        .filter(|b| !b.help_keys.is_empty())
-        .map(|b| (b.help_keys, b.help_desc))
-        .collect();
-    resize_rows.push(("any other key", "done"));
-    vec![("ctrl-b, then", prefix_rows), ("resize mode", resize_rows)]
-});
+static HELP: LazyLock<Vec<(&'static str, Vec<(&'static str, &'static str)>)>> =
+    LazyLock::new(|| {
+        let prefix_rows = PREFIX_BINDINGS
+            .iter()
+            .filter(|b| !b.help_keys.is_empty())
+            .map(|b| (b.help_keys, b.help_desc))
+            .collect();
+        let mut resize_rows: Vec<_> = RESIZE_BINDINGS
+            .iter()
+            .filter(|b| !b.help_keys.is_empty())
+            .map(|b| (b.help_keys, b.help_desc))
+            .collect();
+        resize_rows.push(("any other key", "done"));
+        vec![("ctrl-b, then", prefix_rows), ("resize mode", resize_rows)]
+    });
 
 /// Draws `view` as of `now`, which dates the sidebar's status durations.
 pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
@@ -104,7 +105,6 @@ pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
         }
     }
 
-
     // Render active toast.
     if let Some(toast) = &view.toast
         && now < toast.until
@@ -112,12 +112,10 @@ pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
         render_toast(frame, pane, &toast.text);
     }
 
-
     // Render help modal.
     if matches!(view.mode, Mode::Help) {
         render_help(frame, frame.area());
     }
-
 
     // Render confirm modal. Its background can change under the dialog (e.g.
     // focus jumping to another pane as the one it asks about closes), so the
@@ -262,7 +260,12 @@ fn render_sidebar(frame: &mut Frame, area: Rect, view: &View, now_ms: u64) {
                 if !lines.is_empty() {
                     lines.push(Line::default());
                 }
-                lines.push(folder_row(folder, count, selected == Some(row), inner.width));
+                lines.push(folder_row(
+                    folder,
+                    count,
+                    selected == Some(row),
+                    inner.width,
+                ));
             }
             Row::Pane(id) => {
                 let Some(pane) = view.panes.iter().find(|pane| pane.id == id) else {
@@ -623,9 +626,10 @@ fn render_status_line(frame: &mut Frame, area: Rect, view: &View) {
         }
         Mode::Prefix => Line::from(Span::styled(HINTS.as_str(), Style::new().black().on_cyan())),
         Mode::Help => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
-        Mode::Confirm { .. } => {
-            Line::from(Span::styled(" y/enter delete · n/esc keep ", Style::new().fg(MUTED)))
-        }
+        Mode::Confirm { .. } => Line::from(Span::styled(
+            " y/enter delete · n/esc keep ",
+            Style::new().fg(MUTED),
+        )),
         Mode::Resize => {
             let (label, size) = match view.sidebar.position {
                 SidebarPosition::Left => ("width", view.sidebar.width),
@@ -638,24 +642,26 @@ fn render_status_line(frame: &mut Frame, area: Rect, view: &View) {
         }
         Mode::Normal => match &view.message {
             Some(message) => Line::from(Span::styled(format!(" {message}"), Style::new().red())),
-            None if let Some(folder) = view.selected_folder() => Line::from(vec![
-                Span::styled(
-                    format!(" folder {} ", folder.name),
-                    Style::new().black().on_cyan(),
-                ),
-                Span::styled(
-                    "  ctrl-b r rename · x delete (keeps its panes) · c new pane in it",
-                    Style::new().cyan(),
-                ),
-            ]),
-            None if view.scrollback > 0 => Line::from(Span::styled(
-                format!(
-                    " scrolled back {} lines · scroll down or type to return",
-                    view.scrollback
-                ),
-                Style::new().black().on_yellow(),
-            )),
-            None => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
+            None => match view.selected_folder() {
+                Some(folder) => Line::from(vec![
+                    Span::styled(
+                        format!(" folder {} ", folder.name),
+                        Style::new().black().on_cyan(),
+                    ),
+                    Span::styled(
+                        "  ctrl-b r rename · x delete (keeps its panes) · c new pane in it",
+                        Style::new().cyan(),
+                    ),
+                ]),
+                None if view.scrollback > 0 => Line::from(Span::styled(
+                    format!(
+                        " scrolled back {} lines · scroll down or type to return",
+                        view.scrollback
+                    ),
+                    Style::new().black().on_yellow(),
+                )),
+                None => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
+            },
         },
     };
     frame.render_widget(Paragraph::new(line), area);

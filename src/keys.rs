@@ -28,7 +28,11 @@ pub fn encode(name: &str, application_cursor: bool) -> Option<Vec<u8>> {
     // that read raw input (e.g. a chat REPL) use for "insert newline" rather
     // than "submit".
     if lower == "enter" || lower == "return" {
-        let mut bytes = if shift { b"\n".to_vec() } else { b"\r".to_vec() };
+        let mut bytes = if shift {
+            b"\n".to_vec()
+        } else {
+            b"\r".to_vec()
+        };
         if alt {
             bytes.insert(0, 0x1b);
         }

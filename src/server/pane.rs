@@ -250,6 +250,11 @@ impl PaneRuntime {
         self.master.process_group_leader()
     }
 
+    /// OS pid of the pane's child, if it hasn't exited.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     /// Exit code once the child has exited, without blocking.
     pub fn try_exit_code(&mut self) -> Option<u32> {
         self.child
@@ -264,6 +269,12 @@ impl Drop for PaneRuntime {
     fn drop(&mut self) {
         let _ = self.child.kill();
     }
+}
+
+/// The pane's current working directory, read live from `/proc`. `None` if
+/// the process has exited or `/proc` doesn't have the entry (non-Linux).
+pub fn live_cwd(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
 }
 
 fn pump_output(mut reader: Box<dyn Read + Send>, terminal: &Terminal, writer: &PtyWriter) {

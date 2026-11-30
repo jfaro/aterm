@@ -22,6 +22,10 @@ pub enum Command {
         /// What to do with the server; omit to run it.
         #[command(subcommand)]
         action: Option<ServerAction>,
+
+        /// Start without restoring the previously saved session.
+        #[arg(long)]
+        fresh: bool,
     },
 
     /// Create, inspect and drive panes.
@@ -210,22 +214,9 @@ pub enum AgentAction {
 
 pub async fn run(command: Command) -> Result<()> {
     match command {
-        Command::Server { action: None } => crate::server::run().await,
-        Command::Server {
-            action: Some(ServerAction::Stop),
-        } => {
-            let (conn, _) = Connection::connect().await?;
-            conn.call("server.stop", json!({})).await?;
-            Ok(())
-        }
-        Command::Pane { action } => {
-            let (conn, _) = Connection::connect_or_spawn().await?;
-            pane(&conn, action).await
-        }
-        Command::Folder { action } => {
-            let (conn, _) = Connection::connect_or_spawn().await?;
-            folder(&conn, action).await
-        }
+        Command::Server { action, fresh } => handle_server_command(action, fresh).await,
+        Command::Pane { action } => handle_pane_command(action).await,
+        Command::Folder { action } => handle_folder_command(action).await,
         Command::Agent {
             action:
                 AgentAction::Wait {
@@ -254,6 +245,26 @@ pub async fn run(command: Command) -> Result<()> {
             Ok(())
         }
     }
+}
+
+async fn handle_server_command(action: Option<ServerAction>, fresh: bool) -> Result<()> {
+    if let Some(ServerAction::Stop) = action {
+        let (conn, _) = Connection::connect().await?;
+        conn.call("server.stop", json!({})).await?;
+        return Ok(());
+    }
+
+    crate::server::run(fresh).await
+}
+
+async fn handle_pane_command(action: PaneAction) -> Result<()> {
+    let (conn, _) = Connection::connect_or_spawn().await?;
+    pane(&conn, action).await
+}
+
+async fn handle_folder_command(action: FolderAction) -> Result<()> {
+    let (conn, _) = Connection::connect_or_spawn().await?;
+    folder(&conn, action).await
 }
 
 async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {

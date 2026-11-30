@@ -242,7 +242,9 @@ impl View {
         // clobbered; the folder stays empty, so nothing is lost.
         if matches!(self.mode, Mode::Normal) {
             let emptied = folders.iter().find(|folder| {
-                self.panes.iter().any(|p| self.group_of(p) == Some(folder.id))
+                self.panes
+                    .iter()
+                    .any(|p| self.group_of(p) == Some(folder.id))
                     && !panes.iter().any(|p| p.folder == Some(folder.id))
             });
             if let Some(folder) = emptied {

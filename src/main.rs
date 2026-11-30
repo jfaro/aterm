@@ -6,6 +6,7 @@ mod paths;
 mod protocol;
 mod rpc;
 mod server;
+mod session;
 
 use std::process::ExitCode;
 

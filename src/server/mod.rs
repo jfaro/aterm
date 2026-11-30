@@ -50,6 +50,8 @@ use crate::protocol::Response;
 use crate::protocol::ServerMessage;
 use crate::protocol::events;
 use crate::protocol::unix_millis;
+use crate::session;
+use crate::session::SavedSession;
 use pane::PaneRuntime;
 use pane::SpawnSpec;
 use pane::Terminal;
@@ -62,10 +64,15 @@ const DETECT_EVERY: u64 = 15;
 /// Detection is forced even without new output every this many ticks (~2s),
 /// so agents started in a quiet pane are still noticed.
 const FORCE_DETECT_EVERY: u64 = 120;
+/// The session is autosaved every this many output ticks (~10s), so a crash
+/// or `SIGKILL` loses at most a few seconds of state.
+const AUTOSAVE_EVERY: u64 = 625;
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
+/// Manifest id of Claude Code, used to resume its session on restore.
+const CLAUDE_AGENT: &str = "claude";
 
-pub async fn run() -> Result<()> {
+pub async fn run(fresh: bool) -> Result<()> {
     let socket = paths::socket_path();
     prepare_socket(&socket)?;
     let listener = UnixListener::bind(&socket)
@@ -74,11 +81,17 @@ pub async fn run() -> Result<()> {
     eprintln!("aterm server listening on {}", socket.display());
 
     let server = Arc::new(Server::new(socket.clone()));
+    if !fresh && let Some(saved) = session::load(&paths::session_path()) {
+        server.restore(saved);
+    }
+
     let monitor_server = Arc::clone(&server);
     std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor(&monitor_server))?;
 
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("failed to install SIGTERM handler")?;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
@@ -89,12 +102,14 @@ pub async fn run() -> Result<()> {
             },
             _ = server.shutdown.notified() => break,
             _ = tokio::signal::ctrl_c() => break,
+            _ = terminate.recv() => break,
         }
     }
 
     // Let in-flight responses (e.g. to `server.stop`) reach their clients.
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.stopping.store(true, Ordering::Release);
+    server.save_session();
     server.inner.lock().unwrap().runtimes.clear();
     let _ = std::fs::remove_file(&socket);
     Ok(())
@@ -452,6 +467,104 @@ impl Server {
             }
         }
     }
+
+    /// Every folder and pane, with each pane's `cwd` refreshed from `/proc`
+    /// where the runtime is still alive, in the order [`AppState::list`] and
+    /// [`AppState::folders`] already hand back.
+    fn snapshot(&self) -> SavedSession {
+        let inner = self.inner.lock().unwrap();
+        let folders = inner.state.folders();
+        let panes = inner
+            .state
+            .list()
+            .into_iter()
+            .map(|mut pane| {
+                if let Some(pid) = inner.runtimes.get(&pane.id).and_then(PaneRuntime::pid)
+                    && let Some(cwd) = pane::live_cwd(pid)
+                {
+                    pane.cwd = cwd.display().to_string();
+                }
+                pane
+            })
+            .collect();
+        SavedSession { folders, panes }
+    }
+
+    /// Writes the current session to disk. Failures are logged, not fatal:
+    /// losing the save is better than crashing a running server over it.
+    fn save_session(&self) {
+        let saved = self.snapshot();
+        if let Err(err) = session::save(saved.folders, saved.panes, &paths::session_path()) {
+            eprintln!("aterm: failed to save session: {err}");
+        }
+    }
+
+    /// Recreates every saved folder and pane, best-effort: a pane whose
+    /// directory is gone or whose command fails to spawn is skipped, logged,
+    /// and doesn't stop the rest of the session from loading.
+    fn restore(&self, saved: SavedSession) {
+        let mut inner = self.inner.lock().unwrap();
+
+        let mut folder_ids = HashMap::new();
+        for folder in saved.folders {
+            match inner.state.create_folder(&folder.name) {
+                Ok(created) => {
+                    folder_ids.insert(folder.id, created.id);
+                }
+                Err(err) => eprintln!("aterm: failed to restore folder {:?}: {err}", folder.name),
+            }
+        }
+
+        for pane in saved.panes {
+            let cwd = PathBuf::from(&pane.cwd);
+            let cwd = if cwd.is_dir() {
+                cwd
+            } else {
+                std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+            };
+            let command = if pane.agent.as_deref() == Some(CLAUDE_AGENT) {
+                Some("claude --continue".to_owned())
+            } else if pane.command == "shell" {
+                None
+            } else {
+                Some(pane.command.clone())
+            };
+
+            let id = inner.state.allocate_id();
+            let runtime = match PaneRuntime::spawn(SpawnSpec {
+                id,
+                command: command.as_deref(),
+                cwd: &cwd,
+                rows: pane.rows,
+                cols: pane.cols,
+                socket: self.socket.clone(),
+            }) {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("aterm: failed to restore pane {:?}: {err}", pane.name);
+                    continue;
+                }
+            };
+
+            let folder = pane.folder.and_then(|old| folder_ids.get(&old).copied());
+            let info = PaneInfo {
+                id,
+                name: pane.name,
+                auto_named: pane.auto_named,
+                command: pane.command,
+                cwd: cwd.display().to_string(),
+                rows: pane.rows,
+                cols: pane.cols,
+                agent: None,
+                status: AgentState::Unknown,
+                status_since: unix_millis(SystemTime::now()),
+                rule: None,
+                folder,
+            };
+            inner.state.insert(info);
+            inner.runtimes.insert(id, runtime);
+        }
+    }
 }
 
 /// Background loop: throttled output notifications, detection and reaping.
@@ -484,6 +597,9 @@ fn monitor(server: &Server) {
         if tick.is_multiple_of(DETECT_EVERY) {
             server.reap_exited();
             server.detect(&mut detected_seq, tick.is_multiple_of(FORCE_DETECT_EVERY));
+        }
+        if tick.is_multiple_of(AUTOSAVE_EVERY) {
+            server.save_session();
         }
     }
 }
