@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::claude::SessionId;
 use crate::detect::AgentState;
 
 pub type PaneId = u32;
@@ -93,6 +94,11 @@ pub struct PaneInfo {
     /// the agent starts working again.
     #[serde(default)]
     pub archived: bool,
+
+    /// Claude Code conversation last seen running in the pane, resumed on
+    /// restore so panes sharing a directory each get their own back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_session: Option<SessionId>,
 }
 
 /// A named sidebar folder grouping panes.

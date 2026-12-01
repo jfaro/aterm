@@ -146,28 +146,37 @@ mod tests {
             rule: None,
             folder: None,
             archived,
+            claude_session: Some(
+                "11111111-2222-4333-8444-555555555555"
+                    .to_owned()
+                    .try_into()
+                    .unwrap(),
+            ),
         }
     }
 
     #[test]
-    fn session_round_trips_archived_and_old_files_load_unarchived() {
+    fn session_round_trips_new_fields_and_old_files_load_without_them() {
         let dir = std::env::temp_dir().join(format!("aterm-session-test-{}", std::process::id()));
         let path = dir.join("session.json");
 
         save(vec![], vec![pane(true)], &path).unwrap();
-        assert!(load(&path).unwrap().panes[0].archived);
+        assert_eq!(load(&path).unwrap().panes, vec![pane(true)]);
 
-        // A session saved by a build without archiving has no `archived` key.
+        // A session saved by an older build has neither key.
         let mut old = serde_json::to_value(SavedSession {
             folders: vec![],
             panes: vec![pane(true)],
         })
         .unwrap();
-        old["panes"][0].as_object_mut().unwrap().remove("archived");
+        let old_pane = old["panes"][0].as_object_mut().unwrap();
+        old_pane.remove("archived");
+        old_pane.remove("claude_session");
         std::fs::write(&path, old.to_string()).unwrap();
         let loaded = load(&path).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!loaded.panes[0].archived);
+        assert_eq!(loaded.panes[0].claude_session, None);
     }
 }
