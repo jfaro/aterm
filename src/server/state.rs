@@ -6,6 +6,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::claude::SessionId;
 use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::protocol::FolderId;
@@ -233,6 +234,14 @@ impl AppState {
         Some(pane)
     }
 
+    /// Keeps the last conversation seen, so a pane whose Claude has exited or
+    /// whose registry entry is briefly unreadable still restores it.
+    pub fn set_claude_session(&mut self, id: PaneId, session: SessionId) {
+        if let Some(pane) = self.panes.get_mut(&id) {
+            pane.claude_session = Some(session);
+        }
+    }
+
     /// Records a detection result observed at `now_ms`. Returns true when the
     /// agent or its status changed, i.e. when observers should be notified.
     pub fn apply_detection(
@@ -322,6 +331,7 @@ mod tests {
             rule: None,
             folder: None,
             archived: false,
+            claude_session: None,
         }
     }
 

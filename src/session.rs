@@ -146,28 +146,75 @@ mod tests {
             rule: None,
             folder: None,
             archived,
+            claude_session: Some(
+                "11111111-2222-4333-8444-555555555555"
+                    .to_owned()
+                    .try_into()
+                    .unwrap(),
+            ),
         }
     }
 
     #[test]
-    fn session_round_trips_archived_and_old_files_load_unarchived() {
+    fn session_round_trips_new_fields_and_old_files_load_without_them() {
         let dir = std::env::temp_dir().join(format!("aterm-session-test-{}", std::process::id()));
         let path = dir.join("session.json");
 
         save(vec![], vec![pane(true)], &path).unwrap();
-        assert!(load(&path).unwrap().panes[0].archived);
+        assert_eq!(load(&path).unwrap().panes, vec![pane(true)]);
 
-        // A session saved by a build without archiving has no `archived` key.
+        // A session saved by an older build has neither key.
         let mut old = serde_json::to_value(SavedSession {
             folders: vec![],
             panes: vec![pane(true)],
         })
         .unwrap();
-        old["panes"][0].as_object_mut().unwrap().remove("archived");
+        let old_pane = old["panes"][0].as_object_mut().unwrap();
+        old_pane.remove("archived");
+        old_pane.remove("claude_session");
         std::fs::write(&path, old.to_string()).unwrap();
         let loaded = load(&path).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!loaded.panes[0].archived);
+        assert_eq!(loaded.panes[0].claude_session, None);
+    }
+
+    #[test]
+    fn invalid_claude_session_drops_only_that_id() {
+        let dir = std::env::temp_dir().join(format!("aterm-bad-id-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+        let folder = FolderInfo {
+            id: 7,
+            name: "f".into(),
+        };
+        let good = PaneInfo {
+            id: 2,
+            folder: Some(7),
+            ..pane(false)
+        };
+        let mut file = serde_json::to_value(SavedSession {
+            folders: vec![folder.clone()],
+            panes: vec![pane(true), good.clone()],
+        })
+        .unwrap();
+        file["panes"][0]["claude_session"] = "../../etc/passwd".into();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, file.to_string()).unwrap();
+        let loaded = load(&path);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let loaded = loaded.expect("one bad id must not fail the whole load");
+        assert_eq!(loaded.folders, vec![folder]);
+        assert_eq!(
+            loaded.panes,
+            vec![
+                PaneInfo {
+                    claude_session: None,
+                    ..pane(true)
+                },
+                good
+            ]
+        );
     }
 }
