@@ -214,6 +214,7 @@ impl Server {
             status_since: unix_millis(SystemTime::now()),
             rule: None,
             folder: params.folder,
+            archived: false,
         };
         inner.state.insert(info.clone());
         inner.runtimes.insert(id, runtime);
@@ -271,6 +272,22 @@ impl Server {
             .ok_or_else(|| no_such_pane(params.pane))?
             .clone();
         drop(inner);
+        self.emit(
+            events::PANE_UPDATED,
+            json!({ "pane": info.id, "info": info }),
+        );
+        Ok(info)
+    }
+
+    fn set_pane_archived(&self, params: SetArchivedParams) -> Result<PaneInfo> {
+        let info = self
+            .inner
+            .lock()
+            .unwrap()
+            .state
+            .set_archived(params.pane, params.archived)
+            .ok_or_else(|| no_such_pane(params.pane))?
+            .clone();
         self.emit(
             events::PANE_UPDATED,
             json!({ "pane": info.id, "info": info }),
@@ -560,6 +577,7 @@ impl Server {
                 status_since: unix_millis(SystemTime::now()),
                 rule: None,
                 folder,
+                archived: pane.archived,
             };
             inner.state.insert(info);
             inner.runtimes.insert(id, runtime);
@@ -727,6 +745,7 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
         }
         "pane.resize" => Ok(json!(server.resize_pane(parse(params)?)?)),
         "pane.rename" => Ok(json!(server.rename_pane(parse(params)?)?)),
+        "pane.set_archived" => Ok(json!(server.set_pane_archived(parse(params)?)?)),
         "pane.move" => server.move_pane(parse(params)?),
         "folder.list" => Ok(json!(server.inner.lock().unwrap().state.folders())),
         "folder.create" => Ok(json!(server.create_folder(parse(params)?)?)),
@@ -849,6 +868,12 @@ struct ResizeParams {
 struct RenameParams {
     pane: PaneId,
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SetArchivedParams {
+    pane: PaneId,
+    archived: bool,
 }
 
 #[derive(Deserialize)]

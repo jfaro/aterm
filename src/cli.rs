@@ -130,6 +130,20 @@ pub enum PaneAction {
         name: Option<String>,
     },
 
+    /// Archive a pane you're done with for now but want to keep open: its
+    /// idle agent shows a grey moon instead of green. Undone when the agent
+    /// next starts working.
+    Archive {
+        /// Pane to archive.
+        pane: PaneId,
+    },
+
+    /// Unarchive a pane.
+    Unarchive {
+        /// Pane to unarchive.
+        pane: PaneId,
+    },
+
     /// Move a pane to another position in the sidebar.
     Move {
         /// Pane to move.
@@ -322,6 +336,20 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
             conn.call("pane.send_keys", json!({ "pane": pane, "keys": keys }))
                 .await?;
         }
+        PaneAction::Archive { pane } => {
+            conn.call(
+                "pane.set_archived",
+                json!({ "pane": pane, "archived": true }),
+            )
+            .await?;
+        }
+        PaneAction::Unarchive { pane } => {
+            conn.call(
+                "pane.set_archived",
+                json!({ "pane": pane, "archived": false }),
+            )
+            .await?;
+        }
         PaneAction::Rename { pane, name } => {
             conn.call("pane.rename", json!({ "pane": pane, "name": name }))
                 .await?;
@@ -388,6 +416,12 @@ fn print_pane_table(panes: &[PaneInfo]) {
     );
     for pane in panes {
         let status = serde_json::to_value(pane.status).ok();
+        let status = status.as_ref().and_then(Value::as_str).unwrap_or("?");
+        let status = if pane.archived {
+            format!("{status} (archived)")
+        } else {
+            status.to_owned()
+        };
         let folder = pane
             .folder
             .map_or_else(|| "-".to_owned(), |id| id.to_string());
@@ -397,7 +431,7 @@ fn print_pane_table(panes: &[PaneInfo]) {
             pane.name,
             folder,
             pane.agent.as_deref().unwrap_or("-"),
-            status.as_ref().and_then(Value::as_str).unwrap_or("?"),
+            status,
             pane.command,
         );
     }

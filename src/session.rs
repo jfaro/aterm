@@ -125,3 +125,49 @@ pub fn load(path: &Path) -> Option<SavedSession> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::AgentState;
+
+    fn pane(archived: bool) -> PaneInfo {
+        PaneInfo {
+            id: 1,
+            name: "p".into(),
+            auto_named: true,
+            command: "claude".into(),
+            cwd: "/".into(),
+            rows: 24,
+            cols: 80,
+            agent: Some("claude".into()),
+            status: AgentState::Idle,
+            status_since: 0,
+            rule: None,
+            folder: None,
+            archived,
+        }
+    }
+
+    #[test]
+    fn session_round_trips_archived_and_old_files_load_unarchived() {
+        let dir = std::env::temp_dir().join(format!("aterm-session-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+
+        save(vec![], vec![pane(true)], &path).unwrap();
+        assert!(load(&path).unwrap().panes[0].archived);
+
+        // A session saved by a build without archiving has no `archived` key.
+        let mut old = serde_json::to_value(SavedSession {
+            folders: vec![],
+            panes: vec![pane(true)],
+        })
+        .unwrap();
+        old["panes"][0].as_object_mut().unwrap().remove("archived");
+        std::fs::write(&path, old.to_string()).unwrap();
+        let loaded = load(&path).unwrap();
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!loaded.panes[0].archived);
+    }
+}

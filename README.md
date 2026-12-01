@@ -18,6 +18,8 @@ aterm pane read 1 --lines 20
 aterm pane send-text 1 'fix the failing test' --enter
 aterm pane send-keys 1 down enter       # named keys: enter, esc, ctrl-c, alt-left, f5, …
 aterm pane move 3 1                     # move pane 3 to the top of its folder (or the top level)
+aterm pane archive 3                    # done with pane 3 for now: keep it open, stop showing green
+aterm pane unarchive 3
 
 # Folders.
 aterm folder create backend             # prints the folder's id
@@ -42,6 +44,13 @@ detected agent and then the program name. Renaming pins the name; renaming to
 an empty name (`ctrl-b r`, clear, enter, or `aterm pane rename <id>`) goes
 back to automatic naming.
 
+Archive a pane when you're done with its agent for now but want to keep it
+open: its idle `●` (green, waiting on you) becomes a grey `☾`. An archived
+pane still shows the spinner or the red blocked icon, since those are worth
+seeing, and unarchives on its own once its agent moves from its prompt to
+working, i.e. once you give it more work. Archiving is saved with the session
+and survives a server restart.
+
 Folders group panes in the sidebar, below the panes that aren't in one. A
 folder always has a name, and deleting it moves its panes to the top level
 rather than closing them. Folders are one level deep, and like panes they
@@ -62,6 +71,7 @@ Prefix is `ctrl-b`, followed by:
 | `J`/`shift-↓` | move focused pane down, into the next folder at its end |
 | `K`/`shift-↑` | move focused pane up, into the previous folder at its start |
 | `r`           | rename the selected pane or folder                  |
+| `z`           | archive the focused pane, or unarchive it           |
 | `x`           | close the selected pane, or delete the selected folder |
 | `<`/`>`       | shrink/grow sidebar, enter resize mode              |
 | `b`           | hide/show sidebar                                   |
@@ -114,6 +124,7 @@ and replies look like `{"id": 1, "result": …}` or `{"id": 1, "error": "…"}`.
 | `pane.send_keys`  | `pane`, `keys: [..]`                         |
 | `pane.resize`     | `pane`, `rows`, `cols`                       |
 | `pane.rename`     | `pane`, `name?` (omit or blank to auto-name) |
+| `pane.set_archived` | `pane`, `archived`                         |
 | `pane.move`       | `pane`, `index` (0-based within the group, clamped), `folder?` (omit to stay, `null` for the top level) |
 | `pane.close`      | `pane`                                       |
 | `folder.list`     |                                              |
