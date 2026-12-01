@@ -424,10 +424,10 @@ impl App {
                     self.view.mode = Mode::Prompt { kind, input };
                 }
             }
-            PrefixAction::ToggleInactive => {
+            PrefixAction::ToggleArchived => {
                 if let Some(pane) = self.view.focused_pane() {
-                    let params = json!({ "pane": pane.id, "inactive": !pane.inactive });
-                    self.call_reporting_errors("pane.set_inactive", params)
+                    let params = json!({ "pane": pane.id, "archived": !pane.archived });
+                    self.call_reporting_errors("pane.set_archived", params)
                         .await;
                 }
             }

@@ -130,16 +130,17 @@ pub enum PaneAction {
         name: Option<String>,
     },
 
-    /// Mark a pane inactive: you're done with it for now, so its idle agent
-    /// shows a muted icon instead of green. Cleared when the agent next works.
-    Inactive {
-        /// Pane to mark.
+    /// Archive a pane you're done with for now but want to keep open: its
+    /// idle agent shows a grey moon instead of green. Undone when the agent
+    /// next starts working.
+    Archive {
+        /// Pane to archive.
         pane: PaneId,
     },
 
-    /// Mark an inactive pane active again.
-    Active {
-        /// Pane to mark.
+    /// Unarchive a pane.
+    Unarchive {
+        /// Pane to unarchive.
         pane: PaneId,
     },
 
@@ -335,17 +336,17 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
             conn.call("pane.send_keys", json!({ "pane": pane, "keys": keys }))
                 .await?;
         }
-        PaneAction::Inactive { pane } => {
+        PaneAction::Archive { pane } => {
             conn.call(
-                "pane.set_inactive",
-                json!({ "pane": pane, "inactive": true }),
+                "pane.set_archived",
+                json!({ "pane": pane, "archived": true }),
             )
             .await?;
         }
-        PaneAction::Active { pane } => {
+        PaneAction::Unarchive { pane } => {
             conn.call(
-                "pane.set_inactive",
-                json!({ "pane": pane, "inactive": false }),
+                "pane.set_archived",
+                json!({ "pane": pane, "archived": false }),
             )
             .await?;
         }

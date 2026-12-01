@@ -322,7 +322,7 @@ fn sidebar_row(
     width: u16,
     now_ms: u64,
 ) -> Line<'static> {
-    let (icon, color) = status_icon(pane.status, pane.inactive, now_ms);
+    let (icon, color) = status_icon(pane.status, pane.archived, now_ms);
     let label = match pane.status {
         AgentState::Unknown => String::new(),
         _ => format_elapsed(Duration::from_millis(
@@ -372,12 +372,12 @@ pub fn is_animated(state: AgentState) -> bool {
 }
 
 /// One-column icon for `state`, animated off the wall clock so every pane in
-/// the same state moves in step. `inactive` mutes only the calm states: a
-/// parked pane that starts working or blocks on a prompt still shows it.
-fn status_icon(state: AgentState, inactive: bool, now_ms: u64) -> (&'static str, Color) {
+/// the same state moves in step. `archived` mutes only the calm states: an
+/// archived pane that starts working or blocks on a prompt still shows it.
+fn status_icon(state: AgentState, archived: bool, now_ms: u64) -> (&'static str, Color) {
     let frame = now_ms / ANIMATION_FRAME.as_millis() as u64;
     match state {
-        AgentState::Idle | AgentState::Unknown if inactive => ("◌", MUTED),
+        AgentState::Idle | AgentState::Unknown if archived => ("☾", MUTED),
         AgentState::Working => (
             SPINNER[(frame % SPINNER.len() as u64) as usize],
             Color::Yellow,
@@ -511,7 +511,7 @@ mod tests {
             status_since: 0,
             rule: None,
             folder,
-            inactive: false,
+            archived: false,
         };
         let folder = |id, name: &str| FolderInfo {
             id,
@@ -550,8 +550,8 @@ mod tests {
     }
 
     #[test]
-    fn inactive_mutes_idle_but_not_blocked() {
-        let pane = |id, status, inactive| PaneInfo {
+    fn archived_mutes_idle_but_not_blocked() {
+        let pane = |id, status, archived| PaneInfo {
             id,
             name: format!("p{id}"),
             auto_named: true,
@@ -564,7 +564,7 @@ mod tests {
             status_since: 0,
             rule: None,
             folder: None,
-            inactive,
+            archived,
         };
         let mut view = View::new(super::super::view::Sidebar::default());
         view.set_panes(
@@ -587,7 +587,7 @@ mod tests {
             (cell.symbol().to_owned(), cell.fg)
         };
         assert_eq!(icon(0), ("●".to_owned(), Color::Green));
-        assert_eq!(icon(1), ("◌".to_owned(), MUTED));
+        assert_eq!(icon(1), ("☾".to_owned(), MUTED));
         assert_eq!(icon(2), ("●".to_owned(), Color::Red));
     }
 }

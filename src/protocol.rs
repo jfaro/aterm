@@ -88,11 +88,11 @@ pub struct PaneInfo {
     #[serde(default)]
     pub folder: Option<FolderId>,
 
-    /// Set by the user to park a pane they're done with for now, so an idle
-    /// agent stops showing as waiting on them. Cleared once the agent starts
-    /// working again.
+    /// Set by the user to archive a pane they're done with for now but keep
+    /// open, so an idle agent stops showing as waiting on them. Cleared once
+    /// the agent starts working again.
     #[serde(default)]
-    pub inactive: bool,
+    pub archived: bool,
 }
 
 /// A named sidebar folder grouping panes.

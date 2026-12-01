@@ -227,9 +227,9 @@ impl AppState {
         true
     }
 
-    pub fn set_inactive(&mut self, id: PaneId, inactive: bool) -> Option<&PaneInfo> {
+    pub fn set_archived(&mut self, id: PaneId, archived: bool) -> Option<&PaneInfo> {
         let pane = self.panes.get_mut(&id)?;
-        pane.inactive = inactive;
+        pane.archived = archived;
         Some(pane)
     }
 
@@ -250,11 +250,11 @@ impl AppState {
             pane.status_since = now_ms;
         }
         // Coming from `Unknown` is the agent being detected (e.g. on restore),
-        // not new work, so only a known agent picking up work reactivates.
+        // not new work, so only a known agent picking up work unarchives.
         if detection.state == AgentState::Working
             && matches!(pane.status, AgentState::Idle | AgentState::Blocked)
         {
-            pane.inactive = false;
+            pane.archived = false;
         }
         pane.agent = agent;
         pane.status = detection.state;
@@ -321,7 +321,7 @@ mod tests {
             status_since: 0,
             rule: None,
             folder: None,
-            inactive: false,
+            archived: false,
         }
     }
 
@@ -455,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn inactive_survives_idling_and_clears_when_work_resumes() {
+    fn archived_survives_idling_and_clears_when_work_resumes() {
         let mut state = AppState::default();
         let id = state.allocate_id();
         state.insert(pane(id));
@@ -465,19 +465,19 @@ mod tests {
                 rule: None,
             };
             state.apply_detection(id, Some("claude".into()), detection, 0);
-            state.get(id).unwrap().inactive
+            state.get(id).unwrap().archived
         };
 
-        assert!(state.set_inactive(id, true).unwrap().inactive);
-        // Detecting the agent for the first time (e.g. after a restore) keeps it parked.
+        assert!(state.set_archived(id, true).unwrap().archived);
+        // Detecting the agent for the first time (e.g. after a restore) keeps it archived.
         assert!(detect(&mut state, AgentState::Working));
         assert!(detect(&mut state, AgentState::Idle));
         assert!(detect(&mut state, AgentState::Blocked));
         assert!(!detect(&mut state, AgentState::Working));
 
-        assert!(state.set_inactive(id, true).unwrap().inactive);
-        assert!(!state.set_inactive(id, false).unwrap().inactive);
-        assert!(state.set_inactive(999, true).is_none());
+        assert!(state.set_archived(id, true).unwrap().archived);
+        assert!(!state.set_archived(id, false).unwrap().archived);
+        assert!(state.set_archived(999, true).is_none());
     }
 
     #[test]

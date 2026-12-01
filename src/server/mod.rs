@@ -214,7 +214,7 @@ impl Server {
             status_since: unix_millis(SystemTime::now()),
             rule: None,
             folder: params.folder,
-            inactive: false,
+            archived: false,
         };
         inner.state.insert(info.clone());
         inner.runtimes.insert(id, runtime);
@@ -279,13 +279,13 @@ impl Server {
         Ok(info)
     }
 
-    fn set_pane_inactive(&self, params: SetInactiveParams) -> Result<PaneInfo> {
+    fn set_pane_archived(&self, params: SetArchivedParams) -> Result<PaneInfo> {
         let info = self
             .inner
             .lock()
             .unwrap()
             .state
-            .set_inactive(params.pane, params.inactive)
+            .set_archived(params.pane, params.archived)
             .ok_or_else(|| no_such_pane(params.pane))?
             .clone();
         self.emit(
@@ -577,7 +577,7 @@ impl Server {
                 status_since: unix_millis(SystemTime::now()),
                 rule: None,
                 folder,
-                inactive: pane.inactive,
+                archived: pane.archived,
             };
             inner.state.insert(info);
             inner.runtimes.insert(id, runtime);
@@ -745,7 +745,7 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
         }
         "pane.resize" => Ok(json!(server.resize_pane(parse(params)?)?)),
         "pane.rename" => Ok(json!(server.rename_pane(parse(params)?)?)),
-        "pane.set_inactive" => Ok(json!(server.set_pane_inactive(parse(params)?)?)),
+        "pane.set_archived" => Ok(json!(server.set_pane_archived(parse(params)?)?)),
         "pane.move" => server.move_pane(parse(params)?),
         "folder.list" => Ok(json!(server.inner.lock().unwrap().state.folders())),
         "folder.create" => Ok(json!(server.create_folder(parse(params)?)?)),
@@ -871,9 +871,9 @@ struct RenameParams {
 }
 
 #[derive(Deserialize)]
-struct SetInactiveParams {
+struct SetArchivedParams {
     pane: PaneId,
-    inactive: bool,
+    archived: bool,
 }
 
 #[derive(Deserialize)]

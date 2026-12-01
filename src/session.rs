@@ -125,3 +125,26 @@ pub fn load(path: &Path) -> Option<SavedSession> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_saved_with_unknown_fields_loads_unarchived() {
+        let dir = std::env::temp_dir().join(format!("aterm-session-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"folders":[],"panes":[{"id":1,"name":"p","auto_named":true,
+            "command":"claude","cwd":"/","rows":24,"cols":80,"agent":"claude",
+            "status":"idle","status_since":0,"rule":null,"inactive":true}]}"#,
+        )
+        .unwrap();
+
+        let session = load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!session.panes[0].archived);
+    }
+}

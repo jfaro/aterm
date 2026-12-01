@@ -422,7 +422,7 @@ mod tests {
             status_since: 0,
             rule: None,
             folder: None,
-            inactive: false,
+            archived: false,
         }
     }
 
