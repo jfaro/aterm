@@ -71,7 +71,7 @@ Prefix is `ctrl-b`, followed by:
 | `J`/`shift-↓` | move focused pane down, into the next folder at its end |
 | `K`/`shift-↑` | move focused pane up, into the previous folder at its start |
 | `r`           | rename the selected pane or folder                  |
-| `A`           | archive the focused pane, or unarchive it           |
+| `z`           | archive the focused pane, or unarchive it           |
 | `x`           | close the selected pane, or delete the selected folder |
 | `<`/`>`       | shrink/grow sidebar, enter resize mode              |
 | `b`           | hide/show sidebar                                   |

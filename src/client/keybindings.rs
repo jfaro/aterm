@@ -80,9 +80,9 @@ pub const PREFIX_BINDINGS: &[PrefixBinding] = &[
         action: PrefixAction::Rename,
     },
     PrefixBinding {
-        matches: |key| key.code == KeyCode::Char('A'),
+        matches: |key| key.code == KeyCode::Char('z'),
         hint: None,
-        help_keys: "A",
+        help_keys: "z",
         help_desc: "archive / unarchive pane",
         action: PrefixAction::ToggleArchived,
     },
@@ -240,3 +240,22 @@ pub const RESIZE_BINDINGS: &[ResizeBinding] = &[
         action: ResizeAction::Reset,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn z_only_archives() {
+        let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
+        let prefix: Vec<_> = PREFIX_BINDINGS.iter().filter(|b| (b.matches)(&z)).collect();
+        assert!(matches!(
+            prefix.as_slice(),
+            [PrefixBinding {
+                action: PrefixAction::ToggleArchived,
+                ..
+            }]
+        ));
+        assert!(!RESIZE_BINDINGS.iter().any(|b| (b.matches)(&z)));
+    }
+}
