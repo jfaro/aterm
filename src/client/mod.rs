@@ -424,6 +424,13 @@ impl App {
                     self.view.mode = Mode::Prompt { kind, input };
                 }
             }
+            PrefixAction::ToggleInactive => {
+                if let Some(pane) = self.view.focused_pane() {
+                    let params = json!({ "pane": pane.id, "inactive": !pane.inactive });
+                    self.call_reporting_errors("pane.set_inactive", params)
+                        .await;
+                }
+            }
             PrefixAction::MoveDown => self.move_selected(1).await,
             PrefixAction::MoveUp => self.move_selected(-1).await,
             PrefixAction::FocusNext => self.change_focus(|view| view.cycle_focus(1)),

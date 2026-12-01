@@ -322,7 +322,7 @@ fn sidebar_row(
     width: u16,
     now_ms: u64,
 ) -> Line<'static> {
-    let (icon, color) = status_icon(pane.status, now_ms);
+    let (icon, color) = status_icon(pane.status, pane.inactive, now_ms);
     let label = match pane.status {
         AgentState::Unknown => String::new(),
         _ => format_elapsed(Duration::from_millis(
@@ -372,10 +372,12 @@ pub fn is_animated(state: AgentState) -> bool {
 }
 
 /// One-column icon for `state`, animated off the wall clock so every pane in
-/// the same state moves in step.
-fn status_icon(state: AgentState, now_ms: u64) -> (&'static str, Color) {
+/// the same state moves in step. `inactive` mutes only the calm states: a
+/// parked pane that starts working or blocks on a prompt still shows it.
+fn status_icon(state: AgentState, inactive: bool, now_ms: u64) -> (&'static str, Color) {
     let frame = now_ms / ANIMATION_FRAME.as_millis() as u64;
     match state {
+        AgentState::Idle | AgentState::Unknown if inactive => ("◌", MUTED),
         AgentState::Working => (
             SPINNER[(frame % SPINNER.len() as u64) as usize],
             Color::Yellow,
@@ -509,6 +511,7 @@ mod tests {
             status_since: 0,
             rule: None,
             folder,
+            inactive: false,
         };
         let folder = |id, name: &str| FolderInfo {
             id,
@@ -544,6 +547,48 @@ mod tests {
                 "               │",
             ]
         );
+    }
+
+    #[test]
+    fn inactive_mutes_idle_but_not_blocked() {
+        let pane = |id, status, inactive| PaneInfo {
+            id,
+            name: format!("p{id}"),
+            auto_named: true,
+            command: "claude".into(),
+            cwd: "/".into(),
+            rows: 1,
+            cols: 1,
+            agent: Some("claude".into()),
+            status,
+            status_since: 0,
+            rule: None,
+            folder: None,
+            inactive,
+        };
+        let mut view = View::new(super::super::view::Sidebar::default());
+        view.set_panes(
+            vec![
+                pane(1, AgentState::Idle, false),
+                pane(2, AgentState::Idle, true),
+                pane(3, AgentState::Blocked, true),
+            ],
+            vec![],
+        );
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 3)).unwrap();
+        terminal
+            .draw(|frame| render_sidebar(frame, frame.area(), &view, 0))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let icon = |row| {
+            let cell = &buffer[(1, row)];
+            (cell.symbol().to_owned(), cell.fg)
+        };
+        assert_eq!(icon(0), ("●".to_owned(), Color::Green));
+        assert_eq!(icon(1), ("◌".to_owned(), MUTED));
+        assert_eq!(icon(2), ("●".to_owned(), Color::Red));
     }
 }
 

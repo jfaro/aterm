@@ -130,6 +130,19 @@ pub enum PaneAction {
         name: Option<String>,
     },
 
+    /// Mark a pane inactive: you're done with it for now, so its idle agent
+    /// shows a muted icon instead of green. Cleared when the agent next works.
+    Inactive {
+        /// Pane to mark.
+        pane: PaneId,
+    },
+
+    /// Mark an inactive pane active again.
+    Active {
+        /// Pane to mark.
+        pane: PaneId,
+    },
+
     /// Move a pane to another position in the sidebar.
     Move {
         /// Pane to move.
@@ -321,6 +334,20 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
         PaneAction::SendKeys { pane, keys } => {
             conn.call("pane.send_keys", json!({ "pane": pane, "keys": keys }))
                 .await?;
+        }
+        PaneAction::Inactive { pane } => {
+            conn.call(
+                "pane.set_inactive",
+                json!({ "pane": pane, "inactive": true }),
+            )
+            .await?;
+        }
+        PaneAction::Active { pane } => {
+            conn.call(
+                "pane.set_inactive",
+                json!({ "pane": pane, "inactive": false }),
+            )
+            .await?;
         }
         PaneAction::Rename { pane, name } => {
             conn.call("pane.rename", json!({ "pane": pane, "name": name }))

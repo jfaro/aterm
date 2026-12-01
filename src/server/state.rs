@@ -6,6 +6,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
+use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
@@ -226,6 +227,12 @@ impl AppState {
         true
     }
 
+    pub fn set_inactive(&mut self, id: PaneId, inactive: bool) -> Option<&PaneInfo> {
+        let pane = self.panes.get_mut(&id)?;
+        pane.inactive = inactive;
+        Some(pane)
+    }
+
     /// Records a detection result observed at `now_ms`. Returns true when the
     /// agent or its status changed, i.e. when observers should be notified.
     pub fn apply_detection(
@@ -241,6 +248,13 @@ impl AppState {
         let changed = pane.agent != agent || pane.status != detection.state;
         if changed {
             pane.status_since = now_ms;
+        }
+        // Coming from `Unknown` is the agent being detected (e.g. on restore),
+        // not new work, so only a known agent picking up work reactivates.
+        if detection.state == AgentState::Working
+            && matches!(pane.status, AgentState::Idle | AgentState::Blocked)
+        {
+            pane.inactive = false;
         }
         pane.agent = agent;
         pane.status = detection.state;
@@ -292,7 +306,6 @@ fn clean_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::detect::AgentState;
 
     fn pane(id: PaneId) -> PaneInfo {
         PaneInfo {
@@ -308,6 +321,7 @@ mod tests {
             status_since: 0,
             rule: None,
             folder: None,
+            inactive: false,
         }
     }
 
@@ -438,6 +452,32 @@ mod tests {
         let pane = state.get(id).unwrap();
         assert_eq!(pane.status, AgentState::Unknown);
         assert_eq!(pane.status_since, 30);
+    }
+
+    #[test]
+    fn inactive_survives_idling_and_clears_when_work_resumes() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(pane(id));
+        let detect = |state: &mut AppState, status| {
+            let detection = Detection {
+                state: status,
+                rule: None,
+            };
+            state.apply_detection(id, Some("claude".into()), detection, 0);
+            state.get(id).unwrap().inactive
+        };
+
+        assert!(state.set_inactive(id, true).unwrap().inactive);
+        // Detecting the agent for the first time (e.g. after a restore) keeps it parked.
+        assert!(detect(&mut state, AgentState::Working));
+        assert!(detect(&mut state, AgentState::Idle));
+        assert!(detect(&mut state, AgentState::Blocked));
+        assert!(!detect(&mut state, AgentState::Working));
+
+        assert!(state.set_inactive(id, true).unwrap().inactive);
+        assert!(!state.set_inactive(id, false).unwrap().inactive);
+        assert!(state.set_inactive(999, true).is_none());
     }
 
     #[test]
