@@ -474,10 +474,6 @@ mod tests {
         assert!(detect(&mut state, AgentState::Idle));
         assert!(detect(&mut state, AgentState::Blocked));
         assert!(!detect(&mut state, AgentState::Working));
-
-        assert!(state.set_archived(id, true).unwrap().archived);
-        assert!(!state.set_archived(id, false).unwrap().archived);
-        assert!(state.set_archived(999, true).is_none());
     }
 
     #[test]

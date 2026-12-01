@@ -416,6 +416,12 @@ fn print_pane_table(panes: &[PaneInfo]) {
     );
     for pane in panes {
         let status = serde_json::to_value(pane.status).ok();
+        let status = status.as_ref().and_then(Value::as_str).unwrap_or("?");
+        let status = if pane.archived {
+            format!("{status} (archived)")
+        } else {
+            status.to_owned()
+        };
         let folder = pane
             .folder
             .map_or_else(|| "-".to_owned(), |id| id.to_string());
@@ -425,7 +431,7 @@ fn print_pane_table(panes: &[PaneInfo]) {
             pane.name,
             folder,
             pane.agent.as_deref().unwrap_or("-"),
-            status.as_ref().and_then(Value::as_str).unwrap_or("?"),
+            status,
             pane.command,
         );
     }
