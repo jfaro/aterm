@@ -157,8 +157,7 @@ impl Terminal {
         self.parser.lock().unwrap().screen().application_cursor()
     }
 
-    /// Whether the program turned on bracketed paste (DEC mode 2004) and so
-    /// expects pasted text wrapped in `ESC [ 200 ~` ... `ESC [ 201 ~`.
+    /// Whether the program enabled bracketed paste (DEC mode 2004).
     pub fn bracketed_paste(&self) -> bool {
         self.parser.lock().unwrap().screen().bracketed_paste()
     }
@@ -343,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_whether_the_program_enabled_bracketed_paste() {
+    fn tracks_bracketed_paste_mode() {
         let terminal = Terminal::new(2, 20);
         assert!(!terminal.bracketed_paste());
         terminal.process(b"\x1b[?2004h");

@@ -747,8 +747,7 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
         }
         "pane.paste" => {
             let p: SendTextParams = parse(params)?;
-            // Wrap in bracketed-paste markers only if the program asked for them,
-            // so the choice follows this pane's own mode.
+            // Wrap in markers only if this pane's program asked for them.
             let bracketed = server.terminal(p.pane)?.bracketed_paste();
             server
                 .write_to_pane(p.pane, keys::encode_paste(&p.text, bracketed))

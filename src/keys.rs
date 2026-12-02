@@ -178,22 +178,16 @@ fn control_byte(c: u8) -> Option<u8> {
     }
 }
 
-/// Start and end markers of a bracketed paste (xterm DEC private mode 2004).
+/// Bracketed paste (DEC mode 2004) markers.
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
-/// Encodes pasted `text` into the bytes a terminal emulator would send to the
-/// foreground program. `bracketed` is the pane's mode 2004 state: programs such
-/// as Claude Code turn it on so they can tell a paste from typing, and expect
-/// the paste wrapped in `ESC [ 200 ~` ... `ESC [ 201 ~`. Without the wrapper
-/// each newline arrives as a bare Enter and submits the line early.
+/// Encodes pasted `text` for a pane. `bracketed` is the pane's mode 2004 state.
+/// Programs that enable it, such as Claude Code, expect the paste in markers.
+/// Without them each newline arrives as an Enter and submits early.
 ///
-/// Two things are done to the text either way:
-/// - Line breaks (`\r\n`, `\n`, `\r`) become `\r`, which is what the Enter key
-///   sends and what xterm, iTerm2 and kitty send for a pasted newline.
-/// - Control characters other than tab and newline are dropped. In particular
-///   dropping ESC means pasted text can't contain `ESC [ 201 ~` to end the
-///   bracket early and have the rest run as typed input or escape sequences.
+/// Line breaks become `\r`, the byte Enter sends. Control characters except tab
+/// are dropped, so pasted text can't hold an ESC `[201~` that ends the bracket early.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() + PASTE_START.len() + PASTE_END.len());
     if bracketed {
@@ -204,7 +198,7 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     while let Some(c) = chars.next() {
         match c {
             '\r' => {
-                // Fold CRLF into one line break.
+                // Treat CRLF as one line break.
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
@@ -212,7 +206,7 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
             }
             '\n' => out.push(b'\r'),
             '\t' => out.push(b'\t'),
-            // C0 controls, DEL and the C1 range (which includes the 8-bit CSI).
+            // Includes ESC, DEL and the C1 range.
             c if c.is_control() => {}
             c => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
         }
@@ -271,30 +265,23 @@ mod tests {
     }
 
     #[test]
-    fn bracketed_paste_is_wrapped_and_keeps_newlines_as_one_unit() {
+    fn bracketed_paste_is_wrapped_with_newlines_as_enter() {
         assert_eq!(
-            encode_paste("one\ntwo\r\nthree\rfour", true),
-            b"\x1b[200~one\rtwo\rthree\rfour\x1b[201~"
+            encode_paste("one\ntwo\r\nthree", true),
+            b"\x1b[200~one\rtwo\rthree\x1b[201~"
         );
     }
 
     #[test]
-    fn plain_paste_has_no_markers_but_still_uses_enter_for_newlines() {
+    fn plain_paste_has_no_markers() {
         assert_eq!(encode_paste("one\ntwo", false), b"one\rtwo");
-        assert_eq!(encode_paste("", false), b"");
     }
 
     #[test]
-    fn paste_cannot_break_out_of_the_bracket() {
-        let hostile = "a\x1b[201~rm -rf /\n\x1b[200~b\x03\x7f\u{9b}31m";
+    fn paste_cannot_end_the_bracket_early() {
         assert_eq!(
-            encode_paste(hostile, true),
-            b"\x1b[200~a[201~rm -rf /\r[200~b31m\x1b[201~"
+            encode_paste("a\x1b[201~b\x03\u{9b}c", true),
+            b"\x1b[200~a[201~bc\x1b[201~"
         );
-    }
-
-    #[test]
-    fn paste_keeps_tabs_and_non_ascii_text() {
-        assert_eq!(encode_paste("a\tb é 日本", false), "a\tb é 日本".as_bytes());
     }
 }

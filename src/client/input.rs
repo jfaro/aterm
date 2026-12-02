@@ -11,9 +11,7 @@ pub enum PaneInput {
     /// A text literal.
     Text(String),
 
-    /// Text pasted into the terminal. Unlike [`PaneInput::Text`] the server
-    /// frames it for the pane's paste mode (bracketed or not) and normalizes
-    /// its newlines, so a multi-line paste reaches the program as one paste.
+    /// Pasted text. The server frames it for the pane's paste mode.
     Paste(String),
 
     /// A key name understood by [`crate::keys::encode`].

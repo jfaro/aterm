@@ -121,7 +121,7 @@ and replies look like `{"id": 1, "result": …}` or `{"id": 1, "error": "…"}`.
 | `pane.get`        | `pane`                                       |
 | `pane.read`       | `pane`, `format?: text\|ansi`, `lines?`      |
 | `pane.send_text`  | `pane`, `text`                               |
-| `pane.paste`      | `pane`, `text` (like a terminal paste: wrapped in bracketed-paste markers if the program enabled them, newlines sent as Enter) |
+| `pane.paste`      | `pane`, `text` (wraps in bracketed-paste markers if the program enabled them; newlines become Enter) |
 | `pane.send_keys`  | `pane`, `keys: [..]`                         |
 | `pane.resize`     | `pane`, `rows`, `cols`                       |
 | `pane.rename`     | `pane`, `name?` (omit or blank to auto-name) |
