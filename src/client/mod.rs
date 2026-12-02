@@ -212,7 +212,7 @@ impl App {
             event::Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key).await,
             event::Event::Paste(text) => match &mut self.view.mode {
                 Mode::Prompt { input, .. } => input.push_str(&text),
-                _ => self.send_to_focused(PaneInput::Text(text)).await,
+                _ => self.send_to_focused(PaneInput::Paste(text)).await,
             },
             event::Event::Mouse(mouse) => self.on_mouse(mouse).await,
             event::Event::Resize(width, height) => {
@@ -619,6 +619,7 @@ impl App {
         }
         let (method, params) = match pane_input {
             PaneInput::Text(text) => ("pane.send_text", json!({ "pane": pane, "text": text })),
+            PaneInput::Paste(text) => ("pane.paste", json!({ "pane": pane, "text": text })),
             PaneInput::Key(key) => ("pane.send_keys", json!({ "pane": pane, "keys": [key] })),
         };
         self.call_reporting_errors(method, params).await;
