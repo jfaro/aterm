@@ -406,6 +406,126 @@ fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
+fn render_pane(frame: &mut Frame, area: Rect, view: &View) {
+    if view.focused.is_none() {
+        let hint =
+            Paragraph::new("no panes — press ctrl-b c for a shell, ctrl-b a to run a command")
+                .fg(MUTED)
+                .centered();
+        let middle = Rect {
+            y: area.y + area.height / 2,
+            height: 1,
+            ..area
+        };
+        frame.render_widget(hint, middle);
+        return;
+    }
+
+    let screen = view.screen.screen();
+    let mut cursor = Cursor::default();
+    cursor.hide();
+    frame.render_widget(PseudoTerminal::new(screen).cursor(cursor), area);
+    if let Some(selection) = view.selection {
+        highlight_selection(frame, area, selection);
+    }
+
+    if matches!(view.mode, Mode::Normal)
+        && view.scrollback == 0
+        && view.selected_folder.is_none()
+        && !screen.hide_cursor()
+    {
+        let (row, col) = screen.cursor_position();
+        if row < area.height && col < area.width {
+            frame.set_cursor_position(Position::new(area.x + col, area.y + row));
+        }
+    }
+}
+
+/// Reverses the cells of `area` that `selection`, in `area`-relative cells, covers.
+fn highlight_selection(frame: &mut Frame, area: Rect, selection: Selection) {
+    let buffer = frame.buffer_mut();
+    for row in 0..area.height {
+        for col in 0..area.width {
+            if !selection.contains(Position::new(col, row)) {
+                continue;
+            }
+            if let Some(cell) = buffer.cell_mut(Position::new(area.x + col, area.y + row)) {
+                cell.set_style(Style::new().add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+}
+
+fn render_status(frame: &mut Frame, area: Rect, view: &View) {
+    let block = Block::new()
+        .borders(Borders::TOP)
+        .border_style(Style::new().fg(MUTED));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    render_status_line(frame, inner, view);
+}
+
+fn render_status_line(frame: &mut Frame, area: Rect, view: &View) {
+    let line = match &view.mode {
+        Mode::Prompt { kind, input } => {
+            let prefix = format!(" {}: ", kind.label());
+            let cursor_x = area.x + (prefix.chars().count() + input.chars().count()) as u16;
+            frame.set_cursor_position(Position::new(
+                cursor_x.min(area.right().saturating_sub(1)),
+                area.y,
+            ));
+            let mut spans = vec![
+                Span::styled(prefix, Style::new().cyan()),
+                Span::raw(input.clone()),
+            ];
+            if let Some(message) = &view.message {
+                spans.push(Span::styled(format!("  {message}"), Style::new().red()));
+            }
+            Line::from(spans)
+        }
+        Mode::Prefix => Line::from(Span::styled(HINTS.as_str(), Style::new().black().on_cyan())),
+        Mode::Help => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
+        Mode::Confirm { .. } => Line::from(Span::styled(
+            " y/enter delete · n/esc keep ",
+            Style::new().fg(MUTED),
+        )),
+        Mode::Resize => {
+            let (label, size) = match view.sidebar.position {
+                SidebarPosition::Left => ("width", view.sidebar.width),
+                SidebarPosition::Bottom => ("height", view.sidebar.width),
+            };
+            Line::from(vec![
+                Span::styled(RESIZE_HINTS.as_str(), Style::new().black().on_cyan()),
+                Span::styled(format!("  {label} {size}"), Style::new().cyan()),
+            ])
+        }
+        Mode::Normal => match &view.message {
+            Some(message) => Line::from(Span::styled(format!(" {message}"), Style::new().red())),
+            None => match view.selected_folder() {
+                Some(folder) => Line::from(vec![
+                    Span::styled(
+                        format!(" folder {} ", folder.name),
+                        Style::new().black().on_cyan(),
+                    ),
+                    Span::styled(
+                        "  ctrl-b r rename · x delete (keeps its panes) · c new pane in it",
+                        Style::new().cyan(),
+                    ),
+                ]),
+                None if view.scrollback > 0 => Line::from(Span::styled(
+                    format!(
+                        " scrolled back {} lines · scroll down or type to return",
+                        view.scrollback
+                    ),
+                    Style::new().black().on_yellow(),
+                )),
+                None => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
+            },
+        },
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -599,124 +719,4 @@ mod tests {
         assert_eq!(icon(1), ("☾".to_owned(), MUTED));
         assert_eq!(icon(2), ("●".to_owned(), Color::Red));
     }
-}
-
-fn render_pane(frame: &mut Frame, area: Rect, view: &View) {
-    if view.focused.is_none() {
-        let hint =
-            Paragraph::new("no panes — press ctrl-b c for a shell, ctrl-b a to run a command")
-                .fg(MUTED)
-                .centered();
-        let middle = Rect {
-            y: area.y + area.height / 2,
-            height: 1,
-            ..area
-        };
-        frame.render_widget(hint, middle);
-        return;
-    }
-
-    let screen = view.screen.screen();
-    let mut cursor = Cursor::default();
-    cursor.hide();
-    frame.render_widget(PseudoTerminal::new(screen).cursor(cursor), area);
-    if let Some(selection) = view.selection {
-        highlight_selection(frame, area, selection);
-    }
-
-    if matches!(view.mode, Mode::Normal)
-        && view.scrollback == 0
-        && view.selected_folder.is_none()
-        && !screen.hide_cursor()
-    {
-        let (row, col) = screen.cursor_position();
-        if row < area.height && col < area.width {
-            frame.set_cursor_position(Position::new(area.x + col, area.y + row));
-        }
-    }
-}
-
-/// Reverses the cells of `area` that `selection`, in `area`-relative cells, covers.
-fn highlight_selection(frame: &mut Frame, area: Rect, selection: Selection) {
-    let buffer = frame.buffer_mut();
-    for row in 0..area.height {
-        for col in 0..area.width {
-            if !selection.contains(Position::new(col, row)) {
-                continue;
-            }
-            if let Some(cell) = buffer.cell_mut(Position::new(area.x + col, area.y + row)) {
-                cell.set_style(Style::new().add_modifier(Modifier::REVERSED));
-            }
-        }
-    }
-}
-
-fn render_status(frame: &mut Frame, area: Rect, view: &View) {
-    let block = Block::new()
-        .borders(Borders::TOP)
-        .border_style(Style::new().fg(MUTED));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    render_status_line(frame, inner, view);
-}
-
-fn render_status_line(frame: &mut Frame, area: Rect, view: &View) {
-    let line = match &view.mode {
-        Mode::Prompt { kind, input } => {
-            let prefix = format!(" {}: ", kind.label());
-            let cursor_x = area.x + (prefix.chars().count() + input.chars().count()) as u16;
-            frame.set_cursor_position(Position::new(
-                cursor_x.min(area.right().saturating_sub(1)),
-                area.y,
-            ));
-            let mut spans = vec![
-                Span::styled(prefix, Style::new().cyan()),
-                Span::raw(input.clone()),
-            ];
-            if let Some(message) = &view.message {
-                spans.push(Span::styled(format!("  {message}"), Style::new().red()));
-            }
-            Line::from(spans)
-        }
-        Mode::Prefix => Line::from(Span::styled(HINTS.as_str(), Style::new().black().on_cyan())),
-        Mode::Help => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
-        Mode::Confirm { .. } => Line::from(Span::styled(
-            " y/enter delete · n/esc keep ",
-            Style::new().fg(MUTED),
-        )),
-        Mode::Resize => {
-            let (label, size) = match view.sidebar.position {
-                SidebarPosition::Left => ("width", view.sidebar.width),
-                SidebarPosition::Bottom => ("height", view.sidebar.width),
-            };
-            Line::from(vec![
-                Span::styled(RESIZE_HINTS.as_str(), Style::new().black().on_cyan()),
-                Span::styled(format!("  {label} {size}"), Style::new().cyan()),
-            ])
-        }
-        Mode::Normal => match &view.message {
-            Some(message) => Line::from(Span::styled(format!(" {message}"), Style::new().red())),
-            None => match view.selected_folder() {
-                Some(folder) => Line::from(vec![
-                    Span::styled(
-                        format!(" folder {} ", folder.name),
-                        Style::new().black().on_cyan(),
-                    ),
-                    Span::styled(
-                        "  ctrl-b r rename · x delete (keeps its panes) · c new pane in it",
-                        Style::new().cyan(),
-                    ),
-                ]),
-                None if view.scrollback > 0 => Line::from(Span::styled(
-                    format!(
-                        " scrolled back {} lines · scroll down or type to return",
-                        view.scrollback
-                    ),
-                    Style::new().black().on_yellow(),
-                )),
-                None => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
-            },
-        },
-    };
-    frame.render_widget(Paragraph::new(line), area);
 }
