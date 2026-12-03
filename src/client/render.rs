@@ -62,23 +62,28 @@ static RESIZE_HINTS: LazyLock<String> = LazyLock::new(|| {
     format!(" resize  {} · esc done", items.join(" · "))
 });
 
+/// A help row's keys and description.
+type HelpRow = (&'static str, &'static str);
+
+/// A help section's heading and rows.
+type HelpSection = (&'static str, Vec<HelpRow>);
+
 /// Sections of the help popup: a heading, then (keys, action) rows. Built from
 /// [`PREFIX_BINDINGS`] and [`RESIZE_BINDINGS`] so it can't drift from the actual keys.
-static HELP: LazyLock<Vec<(&'static str, Vec<(&'static str, &'static str)>)>> =
-    LazyLock::new(|| {
-        let prefix_rows = PREFIX_BINDINGS
-            .iter()
-            .filter(|b| !b.help_keys.is_empty())
-            .map(|b| (b.help_keys, b.help_desc))
-            .collect();
-        let mut resize_rows: Vec<_> = RESIZE_BINDINGS
-            .iter()
-            .filter(|b| !b.help_keys.is_empty())
-            .map(|b| (b.help_keys, b.help_desc))
-            .collect();
-        resize_rows.push(("any other key", "done"));
-        vec![("ctrl-b, then", prefix_rows), ("resize mode", resize_rows)]
-    });
+static HELP: LazyLock<Vec<HelpSection>> = LazyLock::new(|| {
+    let prefix_rows = PREFIX_BINDINGS
+        .iter()
+        .filter(|b| !b.help_keys.is_empty())
+        .map(|b| (b.help_keys, b.help_desc))
+        .collect();
+    let mut resize_rows: Vec<_> = RESIZE_BINDINGS
+        .iter()
+        .filter(|b| !b.help_keys.is_empty())
+        .map(|b| (b.help_keys, b.help_desc))
+        .collect();
+    resize_rows.push(("any other key", "done"));
+    vec![("ctrl-b, then", prefix_rows), ("resize mode", resize_rows)]
+});
 
 /// Draws `view` as of `now`, which dates the sidebar's status durations.
 pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
@@ -292,13 +297,14 @@ fn render_sidebar(frame: &mut Frame, area: Rect, view: &View, now_ms: u64) {
 fn folder_row(folder: &FolderInfo, pane_count: usize, selected: bool, width: u16) -> Line<'static> {
     let marker = if selected { "▌" } else { " " };
     let bg = if selected { SELECTED_BG } else { Color::Reset };
+    let disclosure = if folder.collapsed { "▸ " } else { "▾ " };
     let count = pane_count.to_string();
     let name_width = (width as usize).saturating_sub(1 + 2 + 1 + count.len());
     let name: String = folder.name.chars().take(name_width).collect();
 
     Line::from(vec![
         Span::styled(marker, Style::new().cyan().bg(bg)),
-        Span::styled("▾ ", Style::new().fg(MUTED).bg(bg)),
+        Span::styled(disclosure, Style::new().fg(MUTED).bg(bg)),
         Span::styled(format!("{name:<name_width$} "), Style::new().bold().bg(bg)),
         Span::styled(count, Style::new().fg(MUTED).bg(bg)),
     ])
@@ -517,6 +523,7 @@ mod tests {
         let folder = |id, name: &str| FolderInfo {
             id,
             name: name.into(),
+            collapsed: false,
         };
         let mut view = View::new(super::super::view::Sidebar::default());
         view.set_panes(

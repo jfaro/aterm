@@ -187,6 +187,7 @@ mod tests {
         let folder = FolderInfo {
             id: 7,
             name: "f".into(),
+            collapsed: false,
         };
         let good = PaneInfo {
             id: 2,

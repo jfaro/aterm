@@ -431,6 +431,13 @@ impl App {
                         .await;
                 }
             }
+            PrefixAction::ToggleFolderCollapsed => {
+                if let Some(folder) = self.view.selected_folder() {
+                    let params = json!({ "folder": folder.id, "collapsed": !folder.collapsed });
+                    self.call_reporting_errors("folder.set_collapsed", params)
+                        .await;
+                }
+            }
             PrefixAction::MoveDown => self.move_selected(1).await,
             PrefixAction::MoveUp => self.move_selected(-1).await,
             PrefixAction::FocusNext => self.change_focus(|view| view.cycle_focus(1)),

@@ -1,0 +1,22 @@
+name: Version bump
+
+on:
+  pull_request:
+    branches: [master]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure Cargo.toml's version changed
+        run: |
+          base_version=$(git show "${{ github.event.pull_request.base.sha }}:Cargo.toml" | grep -m1 '^version = ')
+          head_version=$(grep -m1 '^version = ' Cargo.toml)
+          if [ "$base_version" = "$head_version" ]; then
+            echo "::error file=Cargo.toml::bump the version (still $head_version)"
+            exit 1
+          fi
