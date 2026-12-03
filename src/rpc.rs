@@ -15,6 +15,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::io::AsyncBufReadExt;
@@ -44,11 +45,15 @@ impl Connection {
     /// once `events.subscribe` has been called; it closes when the server goes away.
     pub async fn connect() -> Result<(Arc<Self>, mpsc::UnboundedReceiver<Event>)> {
         let socket = paths::socket_path();
+
         let stream = UnixStream::connect(&socket)
             .await
             .with_context(|| format!("no server running on {}", socket.display()))?;
+
         let (read_half, write_half) = stream.into_split();
+
         let pending: Pending = Arc::default();
+
         let (events_tx, events_rx) = mpsc::unbounded_channel();
 
         let reader_pending = Arc::clone(&pending);
@@ -94,7 +99,7 @@ impl Connection {
         bail!("server did not start; see {}", paths::log_path().display())
     }
 
-    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+    pub async fn call(&self, method: &str, params: impl Serialize) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -102,7 +107,7 @@ impl Connection {
         let request = Request {
             id,
             method: method.to_owned(),
-            params,
+            params: serde_json::to_value(params)?,
         };
         let mut line = serde_json::to_string(&request)?;
         line.push('\n');
@@ -118,7 +123,11 @@ impl Connection {
         }
     }
 
-    pub async fn call_as<T: DeserializeOwned>(&self, method: &str, params: Value) -> Result<T> {
+    pub async fn call_as<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<T> {
         let value = self.call(method, params).await?;
         serde_json::from_value(value).with_context(|| format!("unexpected response to {method}"))
     }

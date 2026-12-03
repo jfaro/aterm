@@ -6,13 +6,27 @@ use std::sync::Arc;
 use anyhow::Result;
 use clap::Subcommand;
 use serde_json::Value;
-use serde_json::json;
 
 use crate::detect::AgentState;
 use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
+use crate::protocol::methods;
+use crate::protocol::params::CreatePaneParams;
+use crate::protocol::params::FolderNameParams;
+use crate::protocol::params::FolderParams;
+use crate::protocol::params::MoveFolderParams;
+use crate::protocol::params::MovePaneParams;
+use crate::protocol::params::PaneParams;
+use crate::protocol::params::ReadFormat;
+use crate::protocol::params::ReadParams;
+use crate::protocol::params::RenameFolderParams;
+use crate::protocol::params::RenamePaneParams;
+use crate::protocol::params::SendKeysParams;
+use crate::protocol::params::SendTextParams;
+use crate::protocol::params::SetArchivedParams;
+use crate::protocol::params::WaitParams;
 use crate::rpc::Connection;
 
 #[derive(Subcommand)]
@@ -243,8 +257,12 @@ pub async fn run(command: Command) -> Result<()> {
             let timeout_ms = timeout.map(|secs| (secs * 1000.0) as u64);
             let info: PaneInfo = conn
                 .call_as(
-                    "agent.wait",
-                    json!({ "pane": pane, "status": status, "timeout_ms": timeout_ms }),
+                    methods::AGENT_WAIT,
+                    WaitParams {
+                        pane,
+                        status,
+                        timeout_ms,
+                    },
                 )
                 .await?;
             println!("{}", serde_json::to_string(&info)?);
@@ -252,7 +270,7 @@ pub async fn run(command: Command) -> Result<()> {
         }
         Command::Events => {
             let (conn, mut events) = Connection::connect_or_spawn().await?;
-            conn.call("events.subscribe", json!({})).await?;
+            conn.call(methods::EVENTS_SUBSCRIBE, ()).await?;
             while let Some(event) = events.recv().await {
                 println!("{}", serde_json::to_string(&event)?);
             }
@@ -264,7 +282,7 @@ pub async fn run(command: Command) -> Result<()> {
 async fn handle_server_command(action: Option<ServerAction>, fresh: bool) -> Result<()> {
     if let Some(ServerAction::Stop) = action {
         let (conn, _) = Connection::connect().await?;
-        conn.call("server.stop", json!({})).await?;
+        conn.call(methods::SERVER_STOP, ()).await?;
         return Ok(());
     }
 
@@ -296,14 +314,21 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
             let command = (!command.is_empty()).then(|| command.join(" "));
             let info: PaneInfo = conn
                 .call_as(
-                    "pane.create",
-                    json!({ "command": command, "cwd": cwd, "name": name, "folder": folder }),
+                    methods::PANE_CREATE,
+                    CreatePaneParams {
+                        command,
+                        cwd: cwd.map(|dir| dir.display().to_string()),
+                        name,
+                        rows: None,
+                        cols: None,
+                        folder,
+                    },
                 )
                 .await?;
             println!("{}", info.id);
         }
         PaneAction::List { json } => {
-            let panes: Vec<PaneInfo> = conn.call_as("pane.list", json!({})).await?;
+            let panes: Vec<PaneInfo> = conn.call_as(methods::PANE_LIST, ()).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&panes)?);
             } else {
@@ -311,47 +336,66 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
             }
         }
         PaneAction::Read { pane, lines, ansi } => {
-            let format = if ansi { "ansi" } else { "text" };
+            let format = if ansi {
+                ReadFormat::Ansi
+            } else {
+                ReadFormat::Text
+            };
+            let key = if ansi { "ansi" } else { "text" };
             let result = conn
                 .call(
-                    "pane.read",
-                    json!({ "pane": pane, "lines": lines, "format": format }),
+                    methods::PANE_READ,
+                    ReadParams {
+                        pane,
+                        format,
+                        lines,
+                        scrollback: 0,
+                    },
                 )
                 .await?;
-            let body = result
-                .get(format)
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let body = result.get(key).and_then(Value::as_str).unwrap_or_default();
             println!("{body}");
         }
         PaneAction::SendText { pane, text, enter } => {
-            conn.call("pane.send_text", json!({ "pane": pane, "text": text }))
+            conn.call(methods::PANE_SEND_TEXT, SendTextParams { pane, text })
                 .await?;
             if enter {
-                conn.call("pane.send_keys", json!({ "pane": pane, "keys": ["enter"] }))
-                    .await?;
+                conn.call(
+                    methods::PANE_SEND_KEYS,
+                    SendKeysParams {
+                        pane,
+                        keys: vec!["enter".into()],
+                    },
+                )
+                .await?;
             }
         }
         PaneAction::SendKeys { pane, keys } => {
-            conn.call("pane.send_keys", json!({ "pane": pane, "keys": keys }))
+            conn.call(methods::PANE_SEND_KEYS, SendKeysParams { pane, keys })
                 .await?;
         }
         PaneAction::Archive { pane } => {
             conn.call(
-                "pane.set_archived",
-                json!({ "pane": pane, "archived": true }),
+                methods::PANE_SET_ARCHIVED,
+                SetArchivedParams {
+                    pane,
+                    archived: true,
+                },
             )
             .await?;
         }
         PaneAction::Unarchive { pane } => {
             conn.call(
-                "pane.set_archived",
-                json!({ "pane": pane, "archived": false }),
+                methods::PANE_SET_ARCHIVED,
+                SetArchivedParams {
+                    pane,
+                    archived: false,
+                },
             )
             .await?;
         }
         PaneAction::Rename { pane, name } => {
-            conn.call("pane.rename", json!({ "pane": pane, "name": name }))
+            conn.call(methods::PANE_RENAME, RenamePaneParams { pane, name })
                 .await?;
         }
         PaneAction::Move {
@@ -360,15 +404,20 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
             folder,
             top_level,
         } => {
-            let mut params = json!({ "pane": pane, "index": position as usize - 1 });
             // An absent `folder` keeps the pane in its group; `null` is the top level.
-            if folder.is_some() || top_level {
-                params["folder"] = json!(folder);
-            }
-            conn.call("pane.move", params).await?;
+            let folder = (folder.is_some() || top_level).then_some(folder);
+            conn.call(
+                methods::PANE_MOVE,
+                MovePaneParams {
+                    pane,
+                    index: position as usize - 1,
+                    folder,
+                },
+            )
+            .await?;
         }
         PaneAction::Close { pane } => {
-            conn.call("pane.close", json!({ "pane": pane })).await?;
+            conn.call(methods::PANE_CLOSE, PaneParams { pane }).await?;
         }
     }
     Ok(())
@@ -378,12 +427,12 @@ async fn folder(conn: &Arc<Connection>, action: FolderAction) -> Result<()> {
     match action {
         FolderAction::Create { name } => {
             let info: FolderInfo = conn
-                .call_as("folder.create", json!({ "name": name }))
+                .call_as(methods::FOLDER_CREATE, FolderNameParams { name })
                 .await?;
             println!("{}", info.id);
         }
         FolderAction::List { json } => {
-            let folders: Vec<FolderInfo> = conn.call_as("folder.list", json!({})).await?;
+            let folders: Vec<FolderInfo> = conn.call_as(methods::FOLDER_LIST, ()).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&folders)?);
             } else {
@@ -394,15 +443,15 @@ async fn folder(conn: &Arc<Connection>, action: FolderAction) -> Result<()> {
             }
         }
         FolderAction::Rename { folder, name } => {
-            conn.call("folder.rename", json!({ "folder": folder, "name": name }))
+            conn.call(methods::FOLDER_RENAME, RenameFolderParams { folder, name })
                 .await?;
         }
         FolderAction::Delete { folder } => {
-            conn.call("folder.delete", json!({ "folder": folder }))
+            conn.call(methods::FOLDER_DELETE, FolderParams { folder })
                 .await?;
         }
         FolderAction::Move { folder, delta } => {
-            conn.call("folder.move", json!({ "folder": folder, "delta": delta }))
+            conn.call(methods::FOLDER_MOVE, MoveFolderParams { folder, delta })
                 .await?;
         }
     }

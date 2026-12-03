@@ -183,7 +183,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     let block = Block::bordered()
         .border_style(Style::new().fg(MUTED))
-        .title(" help ".bold())
+        .title(format!(" help  v{} ", env!("CARGO_PKG_VERSION")).bold())
         .title_bottom(Span::styled(" any key to close ", Style::new().fg(MUTED)));
     let width = (content_width + 4).min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
