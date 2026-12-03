@@ -359,6 +359,20 @@ impl Server {
         Ok(info)
     }
 
+    fn set_folder_collapsed(&self, params: SetFolderCollapsedParams) -> Result<FolderInfo> {
+        let info = self
+            .inner
+            .lock()
+            .unwrap()
+            .state
+            .set_folder_collapsed(params.folder, params.collapsed)?;
+        self.emit(
+            events::FOLDER_UPDATED,
+            json!({ "folder": info.id, "info": info }),
+        );
+        Ok(info)
+    }
+
     /// Deletes a folder, moving its panes to the top level rather than closing them.
     fn delete_folder(&self, params: FolderParams) -> Result<()> {
         let moved = self
@@ -538,6 +552,9 @@ impl Server {
             match inner.state.create_folder(&folder.name) {
                 Ok(created) => {
                     folder_ids.insert(folder.id, created.id);
+                    if folder.collapsed {
+                        let _ = inner.state.set_folder_collapsed(created.id, true);
+                    }
                 }
                 Err(err) => eprintln!("aterm: failed to restore folder {:?}: {err}", folder.name),
             }
@@ -765,6 +782,7 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
         "folder.list" => Ok(json!(server.inner.lock().unwrap().state.folders())),
         "folder.create" => Ok(json!(server.create_folder(parse(params)?)?)),
         "folder.rename" => Ok(json!(server.rename_folder(parse(params)?)?)),
+        "folder.set_collapsed" => Ok(json!(server.set_folder_collapsed(parse(params)?)?)),
         "folder.move" => server.move_folder(parse(params)?),
         "folder.delete" => {
             server.delete_folder(parse(params)?)?;
@@ -915,6 +933,12 @@ struct FolderNameParams {
 struct RenameFolderParams {
     folder: FolderId,
     name: String,
+}
+
+#[derive(Deserialize)]
+struct SetFolderCollapsedParams {
+    folder: FolderId,
+    collapsed: bool,
 }
 
 #[derive(Deserialize)]

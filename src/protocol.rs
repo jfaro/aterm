@@ -129,6 +129,10 @@ pub struct FolderInfo {
 
     /// Display name, never blank.
     pub name: String,
+
+    /// Whether the folder's panes are hidden in the sidebar.
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 /// Milliseconds since the Unix epoch, saturating at zero for pre-epoch clocks.

@@ -133,6 +133,7 @@ impl AppState {
         let info = FolderInfo {
             id: self.last_folder_id,
             name,
+            collapsed: false,
         };
         self.folders.push(Folder {
             info: info.clone(),
@@ -145,6 +146,12 @@ impl AppState {
         let name = folder_name(name)?;
         let folder = self.folder_mut(id)?;
         folder.info.name = name;
+        Ok(folder.info.clone())
+    }
+
+    pub fn set_folder_collapsed(&mut self, id: FolderId, collapsed: bool) -> Result<FolderInfo> {
+        let folder = self.folder_mut(id)?;
+        folder.info.collapsed = collapsed;
         Ok(folder.info.clone())
     }
 
@@ -174,12 +181,14 @@ impl AppState {
             .iter()
             .position(|f| f.info.id == id)
             .ok_or_else(|| no_such_folder(id))?;
-        if let Some(target) = index.checked_add_signed(delta) {
-            if target < self.folders.len() {
-                self.folders.swap(index, target);
-                return Ok(target);
-            }
+
+        if let Some(target) = index.checked_add_signed(delta)
+            && target < self.folders.len()
+        {
+            self.folders.swap(index, target);
+            return Ok(target);
         }
+
         Ok(index)
     }
 
@@ -434,6 +443,28 @@ mod tests {
         // Ids are never reused.
         state.delete_folder(folder.id).unwrap();
         assert_ne!(state.create_folder("c").unwrap().id, folder.id);
+    }
+
+    #[test]
+    fn folder_collapse_state_round_trips() {
+        let mut state = AppState::default();
+        let folder = state.create_folder("a").unwrap();
+        assert!(!folder.collapsed);
+
+        assert!(
+            state
+                .set_folder_collapsed(folder.id, true)
+                .unwrap()
+                .collapsed
+        );
+        assert!(state.folders()[0].collapsed);
+        assert!(
+            !state
+                .set_folder_collapsed(folder.id, false)
+                .unwrap()
+                .collapsed
+        );
+        assert!(state.set_folder_collapsed(99, true).is_err());
     }
 
     #[test]

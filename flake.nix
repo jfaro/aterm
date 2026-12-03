@@ -18,11 +18,12 @@
           inherit system;
           overlays = [ rust-overlay.overlays.default ];
         };
+        cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
         shellHook = "[[ $- == *i* ]] && exec fish || true";
       in {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "aterm";
-          version = "0.1.0";
+          version = cargoToml.package.version;
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
           # Tests spawn PTYs, which the Nix build sandbox does not provide.
