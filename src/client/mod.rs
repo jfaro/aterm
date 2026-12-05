@@ -227,7 +227,7 @@ impl App {
             event::Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key).await,
             event::Event::Paste(text) => match &mut self.view.mode {
                 Mode::Prompt { input, .. } => input.push_str(&text),
-                _ => self.send_to_focused(PaneInput::Text(text)).await,
+                _ => self.send_to_focused(PaneInput::Paste(text)).await,
             },
             event::Event::Mouse(mouse) => self.on_mouse(mouse).await,
             event::Event::Resize(width, height) => {
@@ -677,6 +677,10 @@ impl App {
         match pane_input {
             PaneInput::Text(text) => {
                 self.call_reporting_errors(methods::PANE_SEND_TEXT, SendTextParams { pane, text })
+                    .await
+            }
+            PaneInput::Paste(text) => {
+                self.call_reporting_errors(methods::PANE_PASTE, SendTextParams { pane, text })
                     .await
             }
             PaneInput::Key(key) => {

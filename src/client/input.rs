@@ -11,6 +11,9 @@ pub enum PaneInput {
     /// A text literal.
     Text(String),
 
+    /// Pasted text. The server frames it for the pane's paste mode.
+    Paste(String),
+
     /// A key name understood by [`crate::keys::encode`].
     Key(String),
 }
