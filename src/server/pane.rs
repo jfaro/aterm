@@ -342,12 +342,26 @@ mod tests {
     }
 
     #[test]
-    fn tracks_bracketed_paste_mode() {
+    fn paste_follows_the_pane_bracketed_mode() {
+        // The same path pane.paste uses: the pane's mode 2004 flag plus encode_paste.
         let terminal = Terminal::new(2, 20);
-        assert!(!terminal.bracketed_paste());
+        let text = "one\ntwo";
+
+        assert_eq!(
+            crate::keys::encode_paste(text, terminal.bracketed_paste()),
+            b"one\rtwo"
+        );
+
         terminal.process(b"\x1b[?2004h");
-        assert!(terminal.bracketed_paste());
+        assert_eq!(
+            crate::keys::encode_paste(text, terminal.bracketed_paste()),
+            b"\x1b[200~one\rtwo\x1b[201~"
+        );
+
         terminal.process(b"\x1b[?2004l");
-        assert!(!terminal.bracketed_paste());
+        assert_eq!(
+            crate::keys::encode_paste(text, terminal.bracketed_paste()),
+            b"one\rtwo"
+        );
     }
 }
