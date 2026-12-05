@@ -129,12 +129,186 @@ pub struct FolderInfo {
 
     /// Display name, never blank.
     pub name: String,
+
+    /// Whether the folder's panes are hidden in the sidebar.
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 /// Milliseconds since the Unix epoch, saturating at zero for pre-epoch clocks.
 pub fn unix_millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// RPC method names, called by clients and matched on by the server's dispatch.
+pub mod methods {
+    // Event actions.
+    pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+
+    // Server actions.
+    pub const SERVER_PING: &str = "server.ping";
+    pub const SERVER_STOP: &str = "server.stop";
+
+    // Agent actions.
+    pub const AGENT_WAIT: &str = "agent.wait";
+
+    // Pane actions.
+    pub const PANE_CREATE: &str = "pane.create";
+    pub const PANE_LIST: &str = "pane.list";
+    pub const PANE_GET: &str = "pane.get";
+    pub const PANE_READ: &str = "pane.read";
+    pub const PANE_SEND_TEXT: &str = "pane.send_text";
+    pub const PANE_PASTE: &str = "pane.paste";
+    pub const PANE_SEND_KEYS: &str = "pane.send_keys";
+    pub const PANE_RESIZE: &str = "pane.resize";
+    pub const PANE_RENAME: &str = "pane.rename";
+    pub const PANE_SET_ARCHIVED: &str = "pane.set_archived";
+    pub const PANE_MOVE: &str = "pane.move";
+    pub const PANE_CLOSE: &str = "pane.close";
+
+    // Folder actions.
+    pub const FOLDER_LIST: &str = "folder.list";
+    pub const FOLDER_CREATE: &str = "folder.create";
+    pub const FOLDER_RENAME: &str = "folder.rename";
+    pub const FOLDER_SET_COLLAPSED: &str = "folder.set_collapsed";
+    pub const FOLDER_MOVE: &str = "folder.move";
+    pub const FOLDER_DELETE: &str = "folder.delete";
+}
+
+/// Request param shapes, shared by clients (which build and serialize them)
+/// and the server's dispatch (which deserializes them), so the two sides
+/// can't drift apart on field names or shapes.
+pub mod params {
+    use serde::Deserialize;
+    use serde::Serialize;
+
+    use super::FolderId;
+    use super::PaneId;
+    use crate::detect::AgentState;
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct PaneParams {
+        pub pane: PaneId,
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+    pub struct CreatePaneParams {
+        pub command: Option<String>,
+        pub cwd: Option<String>,
+        pub name: Option<String>,
+        pub rows: Option<u16>,
+        pub cols: Option<u16>,
+        pub folder: Option<FolderId>,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum ReadFormat {
+        #[default]
+        Text,
+        Ansi,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ReadParams {
+        pub pane: PaneId,
+        #[serde(default)]
+        pub format: ReadFormat,
+        pub lines: Option<usize>,
+        #[serde(default)]
+        pub scrollback: usize,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SendTextParams {
+        pub pane: PaneId,
+        pub text: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SendKeysParams {
+        pub pane: PaneId,
+        pub keys: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ResizeParams {
+        pub pane: PaneId,
+        pub rows: u16,
+        pub cols: u16,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct RenamePaneParams {
+        pub pane: PaneId,
+        pub name: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SetArchivedParams {
+        pub pane: PaneId,
+        pub archived: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct MovePaneParams {
+        pub pane: PaneId,
+        pub index: usize,
+
+        /// Absent keeps the pane in its group; `null` is the top level.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        pub folder: Option<Option<FolderId>>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct FolderParams {
+        pub folder: FolderId,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct FolderNameParams {
+        pub name: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct RenameFolderParams {
+        pub folder: FolderId,
+        pub name: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct SetFolderCollapsedParams {
+        pub folder: FolderId,
+        pub collapsed: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct MoveFolderParams {
+        pub folder: FolderId,
+        pub delta: i32,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct WaitParams {
+        pub pane: PaneId,
+        pub status: AgentState,
+        pub timeout_ms: Option<u64>,
+    }
+
+    /// Wraps a field that is present, even as `null`, in `Some`, so that with
+    /// `#[serde(default)]` an absent field is told apart from a `null` one.
+    fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        T::deserialize(deserializer).map(Some)
+    }
 }
 
 pub mod events {

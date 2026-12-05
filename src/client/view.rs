@@ -13,6 +13,7 @@ use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 28;
+
 pub const MIN_SIDEBAR_WIDTH: u16 = 16;
 
 /// Sidebar's minimum size in rows when docked at the bottom, where a
@@ -26,8 +27,9 @@ const MIN_PANE_EXTENT: u16 = 20;
 const MIN_PANE_ROWS: u16 = 6;
 
 /// Where the sidebar is drawn relative to the pane.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarPosition {
+    #[default]
     Left,
     Bottom,
 }
@@ -38,12 +40,6 @@ impl SidebarPosition {
             Self::Left => Self::Bottom,
             Self::Bottom => Self::Left,
         }
-    }
-}
-
-impl Default for SidebarPosition {
-    fn default() -> Self {
-        Self::Left
     }
 }
 
@@ -283,7 +279,9 @@ impl View {
         let mut rows: Vec<Row> = self.group(None).into_iter().map(Row::Pane).collect();
         for folder in &self.folders {
             rows.push(Row::Folder(folder.id));
-            rows.extend(self.group(Some(folder.id)).into_iter().map(Row::Pane));
+            if !folder.collapsed {
+                rows.extend(self.group(Some(folder.id)).into_iter().map(Row::Pane));
+            }
         }
         rows
     }
@@ -457,6 +455,7 @@ mod tests {
         FolderInfo {
             id,
             name: format!("f{id}"),
+            collapsed: false,
         }
     }
 
@@ -494,6 +493,23 @@ mod tests {
         // A pane naming a folder not listed yet shows at the top level.
         view.set_panes(vec![pane(1), in_folder(2, 99)], vec![]);
         assert_eq!(view.rows(), [Row::Pane(1), Row::Pane(2)]);
+    }
+
+    #[test]
+    fn collapsed_folder_hides_its_panes_but_keeps_its_row() {
+        let mut view = View::new(Sidebar::default());
+        let collapsed = FolderInfo {
+            collapsed: true,
+            ..folder(10)
+        };
+        view.set_panes(
+            vec![pane(1), in_folder(2, 10), in_folder(3, 10)],
+            vec![collapsed, folder(20)],
+        );
+        assert_eq!(
+            view.rows(),
+            [Row::Pane(1), Row::Folder(10), Row::Folder(20)]
+        );
     }
 
     #[test]

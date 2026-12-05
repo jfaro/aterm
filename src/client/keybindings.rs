@@ -16,6 +16,7 @@ pub enum PrefixAction {
     NewFolder,
     Rename,
     ToggleArchived,
+    ToggleFolderCollapsed,
     FocusNext,
     FocusPrev,
     FocusIndex,
@@ -85,6 +86,13 @@ pub const PREFIX_BINDINGS: &[PrefixBinding] = &[
         help_keys: "z",
         help_desc: "archive / unarchive pane",
         action: PrefixAction::ToggleArchived,
+    },
+    PrefixBinding {
+        matches: |key| key.code == KeyCode::Enter,
+        hint: None,
+        help_keys: "enter",
+        help_desc: "collapse / expand folder",
+        action: PrefixAction::ToggleFolderCollapsed,
     },
     PrefixBinding {
         matches: |key| {

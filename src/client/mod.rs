@@ -32,8 +32,7 @@ use crossterm::execute;
 use ratatui::DefaultTerminal;
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
-use serde_json::Value;
-use serde_json::json;
+use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::protocol::Event;
@@ -42,6 +41,22 @@ use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
 use crate::protocol::events;
+use crate::protocol::methods;
+use crate::protocol::params::CreatePaneParams;
+use crate::protocol::params::FolderNameParams;
+use crate::protocol::params::FolderParams;
+use crate::protocol::params::MoveFolderParams;
+use crate::protocol::params::MovePaneParams;
+use crate::protocol::params::PaneParams;
+use crate::protocol::params::ReadFormat;
+use crate::protocol::params::ReadParams;
+use crate::protocol::params::RenameFolderParams;
+use crate::protocol::params::RenamePaneParams;
+use crate::protocol::params::ResizeParams;
+use crate::protocol::params::SendKeysParams;
+use crate::protocol::params::SendTextParams;
+use crate::protocol::params::SetArchivedParams;
+use crate::protocol::params::SetFolderCollapsedParams;
 use crate::rpc::Connection;
 use input::PaneInput;
 use keybindings::PrefixAction;
@@ -73,7 +88,7 @@ pub async fn attach(sidebar_width: u16) -> Result<()> {
     }
 
     let (conn, server_events) = Connection::connect_or_spawn().await?;
-    conn.call("events.subscribe", json!({})).await?;
+    conn.call(methods::EVENTS_SUBSCRIBE, ()).await?;
 
     let mut terminal = ratatui::init();
     let _ = execute!(stdout(), EnableBracketedPaste, MouseReporting(true));
@@ -239,6 +254,10 @@ impl App {
     async fn on_normal_key(&mut self, key: KeyEvent) {
         if input::is_prefix(&key) {
             self.view.mode = Mode::Prefix;
+        } else if key.code == KeyCode::Enter && self.view.selected_folder().is_some() {
+            // A folder row stays selected until another row is, so plain Enter
+            // toggles it rather than falling through to the pane behind it.
+            self.toggle_selected_folder_collapsed().await;
         } else if let Some(pane_input) = input::translate(&key) {
             self.send_to_focused(pane_input).await;
         }
@@ -247,7 +266,7 @@ impl App {
     async fn on_confirm_key(&mut self, key: KeyEvent, folder: FolderId, name: String) {
         match key.code {
             KeyCode::Enter | KeyCode::Char('y' | 'Y') => {
-                self.call_reporting_errors("folder.delete", json!({ "folder": folder }))
+                self.call_reporting_errors(methods::FOLDER_DELETE, FolderParams { folder })
                     .await;
             }
             KeyCode::Char('n' | 'N') | KeyCode::Esc => {}
@@ -426,11 +445,15 @@ impl App {
             }
             PrefixAction::ToggleArchived => {
                 if let Some(pane) = self.view.focused_pane() {
-                    let params = json!({ "pane": pane.id, "archived": !pane.archived });
-                    self.call_reporting_errors("pane.set_archived", params)
+                    let params = SetArchivedParams {
+                        pane: pane.id,
+                        archived: !pane.archived,
+                    };
+                    self.call_reporting_errors(methods::PANE_SET_ARCHIVED, params)
                         .await;
                 }
             }
+            PrefixAction::ToggleFolderCollapsed => self.toggle_selected_folder_collapsed().await,
             PrefixAction::MoveDown => self.move_selected(1).await,
             PrefixAction::MoveUp => self.move_selected(-1).await,
             PrefixAction::FocusNext => self.change_focus(|view| view.cycle_focus(1)),
@@ -445,11 +468,11 @@ impl App {
             // Deleting a folder moves its panes to the top level; it never closes them.
             PrefixAction::CloseOrDelete => match (self.view.selected_folder, self.view.focused) {
                 (Some(folder), _) => {
-                    self.call_reporting_errors("folder.delete", json!({ "folder": folder }))
+                    self.call_reporting_errors(methods::FOLDER_DELETE, FolderParams { folder })
                         .await
                 }
                 (None, Some(pane)) => {
-                    self.call_reporting_errors("pane.close", json!({ "pane": pane }))
+                    self.call_reporting_errors(methods::PANE_CLOSE, PaneParams { pane })
                         .await
                 }
                 (None, None) => {}
@@ -522,13 +545,16 @@ impl App {
                 self.view.mode = Mode::Prompt { kind, input };
             }
             PromptKind::NewFolder => {
-                self.call_reporting_errors("folder.create", json!({ "name": input }))
+                self.call_reporting_errors(methods::FOLDER_CREATE, FolderNameParams { name: input })
                     .await
             }
             PromptKind::RenameFolder(folder) => {
                 self.call_reporting_errors(
-                    "folder.rename",
-                    json!({ "folder": folder, "name": input }),
+                    methods::FOLDER_RENAME,
+                    RenameFolderParams {
+                        folder,
+                        name: input,
+                    },
                 )
                 .await
             }
@@ -536,8 +562,11 @@ impl App {
             PromptKind::Rename => {
                 if let Some(pane) = self.view.focused {
                     self.call_reporting_errors(
-                        "pane.rename",
-                        json!({ "pane": pane, "name": input }),
+                        methods::PANE_RENAME,
+                        RenamePaneParams {
+                            pane,
+                            name: Some(input),
+                        },
                     )
                     .await;
                 }
@@ -573,8 +602,12 @@ impl App {
 
         // The server's `pane.moved` event triggers the list refresh.
         self.call_reporting_errors(
-            "pane.move",
-            json!({ "pane": pane, "folder": folder, "index": index }),
+            methods::PANE_MOVE,
+            MovePaneParams {
+                pane,
+                index,
+                folder: Some(folder),
+            },
         )
         .await;
     }
@@ -583,19 +616,43 @@ impl App {
     /// or down (+1); a no-op at either end of the sidebar.
     async fn move_folder(&mut self, folder: FolderId, delta: isize) {
         // The server's `folder.moved` event triggers the list refresh.
-        self.call_reporting_errors("folder.move", json!({ "folder": folder, "delta": delta }))
-            .await;
+        self.call_reporting_errors(
+            methods::FOLDER_MOVE,
+            MoveFolderParams {
+                folder,
+                delta: delta as i32,
+            },
+        )
+        .await;
+    }
+
+    async fn toggle_selected_folder_collapsed(&mut self) {
+        if let Some(folder) = self.view.selected_folder() {
+            let params = SetFolderCollapsedParams {
+                folder: folder.id,
+                collapsed: !folder.collapsed,
+            };
+            self.call_reporting_errors(methods::FOLDER_SET_COLLAPSED, params)
+                .await;
+        }
     }
 
     async fn create_pane(&mut self, command: Option<String>) {
-        let params = json!({
-            "command": command,
-            "cwd": std::env::current_dir().ok(),
-            "rows": self.pane_area.height,
-            "cols": self.pane_area.width,
-            "folder": self.view.current_folder(),
-        });
-        match self.conn.call_as::<PaneInfo>("pane.create", params).await {
+        let params = CreatePaneParams {
+            command,
+            cwd: std::env::current_dir()
+                .ok()
+                .map(|dir| dir.display().to_string()),
+            name: None,
+            rows: Some(self.pane_area.height),
+            cols: Some(self.pane_area.width),
+            folder: self.view.current_folder(),
+        };
+        match self
+            .conn
+            .call_as::<PaneInfo>(methods::PANE_CREATE, params)
+            .await
+        {
             Ok(info) => {
                 self.view.focused = Some(info.id);
                 self.view.selected_folder = None;
@@ -617,15 +674,29 @@ impl App {
             self.view.scrollback = 0;
             self.screen_dirty = true;
         }
-        let (method, params) = match pane_input {
-            PaneInput::Text(text) => ("pane.send_text", json!({ "pane": pane, "text": text })),
-            PaneInput::Paste(text) => ("pane.paste", json!({ "pane": pane, "text": text })),
-            PaneInput::Key(key) => ("pane.send_keys", json!({ "pane": pane, "keys": [key] })),
-        };
-        self.call_reporting_errors(method, params).await;
+        match pane_input {
+            PaneInput::Text(text) => {
+                self.call_reporting_errors(methods::PANE_SEND_TEXT, SendTextParams { pane, text })
+                    .await
+            }
+            PaneInput::Paste(text) => {
+                self.call_reporting_errors(methods::PANE_PASTE, SendTextParams { pane, text })
+                    .await
+            }
+            PaneInput::Key(key) => {
+                self.call_reporting_errors(
+                    methods::PANE_SEND_KEYS,
+                    SendKeysParams {
+                        pane,
+                        keys: vec![key],
+                    },
+                )
+                .await
+            }
+        }
     }
 
-    async fn call_reporting_errors(&mut self, method: &str, params: Value) {
+    async fn call_reporting_errors(&mut self, method: &str, params: impl Serialize) {
         if let Err(err) = self.conn.call(method, params).await {
             self.view.message = Some(format!("{err:#}"));
         }
@@ -634,19 +705,23 @@ impl App {
     /// Fetches the pane list and makes every pane match the client's pane area.
     async fn refresh_panes(&mut self) -> Result<()> {
         self.list_dirty = false;
-        let panes: Vec<PaneInfo> = self.conn.call_as("pane.list", json!({})).await?;
+        let panes: Vec<PaneInfo> = self.conn.call_as(methods::PANE_LIST, ()).await?;
         let (rows, cols) = (self.pane_area.height.max(1), self.pane_area.width.max(1));
         for pane in panes.iter().filter(|p| (p.rows, p.cols) != (rows, cols)) {
             // Failure means the pane just went away; the next list refresh drops it.
             let _ = self
                 .conn
                 .call(
-                    "pane.resize",
-                    json!({ "pane": pane.id, "rows": rows, "cols": cols }),
+                    methods::PANE_RESIZE,
+                    ResizeParams {
+                        pane: pane.id,
+                        rows,
+                        cols,
+                    },
                 )
                 .await;
         }
-        let folders: Vec<FolderInfo> = self.conn.call_as("folder.list", json!({})).await?;
+        let folders: Vec<FolderInfo> = self.conn.call_as(methods::FOLDER_LIST, ()).await?;
         if self.view.set_panes(panes, folders) {
             self.screen_dirty = true;
         }
@@ -666,8 +741,13 @@ impl App {
         };
         let (mut scrollback, mut alternate_screen) = (0, false);
         if let Some(pane) = pane {
-            let params = json!({ "pane": pane, "format": "ansi", "scrollback": requested });
-            match self.conn.call("pane.read", params).await {
+            let params = ReadParams {
+                pane,
+                format: ReadFormat::Ansi,
+                lines: None,
+                scrollback: requested,
+            };
+            match self.conn.call(methods::PANE_READ, params).await {
                 Ok(result) => {
                     screen.process(result["ansi"].as_str().unwrap_or_default().as_bytes());
                     scrollback = result["scrollback"].as_u64().unwrap_or(0) as usize;

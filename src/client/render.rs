@@ -62,23 +62,28 @@ static RESIZE_HINTS: LazyLock<String> = LazyLock::new(|| {
     format!(" resize  {} · esc done", items.join(" · "))
 });
 
+/// A help row's keys and description.
+type HelpRow = (&'static str, &'static str);
+
+/// A help section's heading and rows.
+type HelpSection = (&'static str, Vec<HelpRow>);
+
 /// Sections of the help popup: a heading, then (keys, action) rows. Built from
 /// [`PREFIX_BINDINGS`] and [`RESIZE_BINDINGS`] so it can't drift from the actual keys.
-static HELP: LazyLock<Vec<(&'static str, Vec<(&'static str, &'static str)>)>> =
-    LazyLock::new(|| {
-        let prefix_rows = PREFIX_BINDINGS
-            .iter()
-            .filter(|b| !b.help_keys.is_empty())
-            .map(|b| (b.help_keys, b.help_desc))
-            .collect();
-        let mut resize_rows: Vec<_> = RESIZE_BINDINGS
-            .iter()
-            .filter(|b| !b.help_keys.is_empty())
-            .map(|b| (b.help_keys, b.help_desc))
-            .collect();
-        resize_rows.push(("any other key", "done"));
-        vec![("ctrl-b, then", prefix_rows), ("resize mode", resize_rows)]
-    });
+static HELP: LazyLock<Vec<HelpSection>> = LazyLock::new(|| {
+    let prefix_rows = PREFIX_BINDINGS
+        .iter()
+        .filter(|b| !b.help_keys.is_empty())
+        .map(|b| (b.help_keys, b.help_desc))
+        .collect();
+    let mut resize_rows: Vec<_> = RESIZE_BINDINGS
+        .iter()
+        .filter(|b| !b.help_keys.is_empty())
+        .map(|b| (b.help_keys, b.help_desc))
+        .collect();
+    resize_rows.push(("any other key", "done"));
+    vec![("ctrl-b, then", prefix_rows), ("resize mode", resize_rows)]
+});
 
 /// Draws `view` as of `now`, which dates the sidebar's status durations.
 pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
@@ -178,7 +183,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
     let block = Block::bordered()
         .border_style(Style::new().fg(MUTED))
-        .title(" help ".bold())
+        .title(format!(" help  v{} ", env!("CARGO_PKG_VERSION")).bold())
         .title_bottom(Span::styled(" any key to close ", Style::new().fg(MUTED)));
     let width = (content_width + 4).min(area.width);
     let height = (lines.len() as u16 + 2).min(area.height);
@@ -292,13 +297,14 @@ fn render_sidebar(frame: &mut Frame, area: Rect, view: &View, now_ms: u64) {
 fn folder_row(folder: &FolderInfo, pane_count: usize, selected: bool, width: u16) -> Line<'static> {
     let marker = if selected { "▌" } else { " " };
     let bg = if selected { SELECTED_BG } else { Color::Reset };
+    let disclosure = if folder.collapsed { "▸ " } else { "▾ " };
     let count = pane_count.to_string();
     let name_width = (width as usize).saturating_sub(1 + 2 + 1 + count.len());
     let name: String = folder.name.chars().take(name_width).collect();
 
     Line::from(vec![
         Span::styled(marker, Style::new().cyan().bg(bg)),
-        Span::styled("▾ ", Style::new().fg(MUTED).bg(bg)),
+        Span::styled(disclosure, Style::new().fg(MUTED).bg(bg)),
         Span::styled(format!("{name:<name_width$} "), Style::new().bold().bg(bg)),
         Span::styled(count, Style::new().fg(MUTED).bg(bg)),
     ])
@@ -397,200 +403,6 @@ fn format_elapsed(elapsed: Duration) -> String {
         60..3_600 => format!("{}m", secs / 60),
         3_600..86_400 => format!("{}h", secs / 3_600),
         _ => format!("{}d", secs / 86_400),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn elapsed_uses_largest_whole_unit() {
-        let format = |secs| format_elapsed(Duration::from_secs(secs));
-        assert_eq!(format(0), "0s");
-        assert_eq!(format(59), "59s");
-        assert_eq!(format(60), "1m");
-        assert_eq!(format(3_599), "59m");
-        assert_eq!(format(3_600), "1h");
-        assert_eq!(format(86_399), "23h");
-        assert_eq!(format(86_400 * 3), "3d");
-    }
-
-    fn draw_help(width: u16, height: u16) -> String {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal
-            .draw(|frame| render_help(frame, frame.area()))
-            .unwrap();
-        terminal.backend().to_string()
-    }
-
-    #[test]
-    fn help_lists_every_action_and_fits_tiny_screens() {
-        let screen = draw_help(80, 30);
-        for (_, rows) in HELP.iter() {
-            for (_, action) in rows.iter() {
-                assert!(screen.contains(action), "{action} missing from:\n{screen}");
-            }
-        }
-        draw_help(3, 2);
-    }
-
-    #[test]
-    fn toast_sits_in_the_bottom_right_corner() {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 4)).unwrap();
-        terminal
-            .draw(|frame| render_toast(frame, frame.area(), "copied"))
-            .unwrap();
-        let lines: Vec<String> = terminal
-            .backend()
-            .buffer()
-            .content()
-            .chunks(12)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                "            ",
-                "  ╭────────╮",
-                "  │ copied │",
-                "  ╰────────╯",
-            ]
-        );
-
-        // Too small to fit: draws nothing rather than a clipped box.
-        terminal
-            .draw(|frame| render_toast(frame, Rect::new(0, 0, 6, 4), "copied"))
-            .unwrap();
-        assert!(
-            terminal
-                .backend()
-                .buffer()
-                .content()
-                .iter()
-                .all(|c| c.symbol() == " ")
-        );
-    }
-
-    #[test]
-    fn selection_reverses_only_the_cells_it_covers() {
-        let area = Rect::new(2, 1, 4, 3);
-        let selection = Selection {
-            anchor: Position::new(3, 0),
-            head: Position::new(1, 1),
-            dragging: false,
-        };
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 5)).unwrap();
-        terminal
-            .draw(|frame| highlight_selection(frame, area, selection))
-            .unwrap();
-
-        let buffer = terminal.backend().buffer();
-        let reversed: Vec<(u16, u16)> = (0..5)
-            .flat_map(|y| (0..8).map(move |x| (x, y)))
-            .filter(|&(x, y)| buffer[(x, y)].modifier.contains(Modifier::REVERSED))
-            .collect();
-        assert_eq!(reversed, [(5, 1), (2, 2), (3, 2)]);
-    }
-
-    #[test]
-    fn sidebar_shows_folders_after_top_level_panes() {
-        let pane = |id, folder| PaneInfo {
-            id,
-            name: format!("p{id}"),
-            auto_named: true,
-            command: "sh".into(),
-            cwd: "/".into(),
-            rows: 1,
-            cols: 1,
-            agent: None,
-            status: AgentState::Unknown,
-            status_since: 0,
-            rule: None,
-            folder,
-            archived: false,
-            claude_session: None,
-        };
-        let folder = |id, name: &str| FolderInfo {
-            id,
-            name: name.into(),
-        };
-        let mut view = View::new(super::super::view::Sidebar::default());
-        view.set_panes(
-            vec![pane(1, None), pane(2, Some(10)), pane(3, Some(10))],
-            vec![folder(10, "backend"), folder(20, "frontend")],
-        );
-        view.cycle_focus(1);
-
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 6)).unwrap();
-        terminal
-            .draw(|frame| render_sidebar(frame, frame.area(), &view, 0))
-            .unwrap();
-        let lines: Vec<String> = terminal
-            .backend()
-            .buffer()
-            .content()
-            .chunks(16)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-            .collect();
-        assert_eq!(
-            lines,
-            [
-                " ○ 1 p1        │",
-                "▌▾ backend    2│",
-                "  ○ 2 p2       │",
-                "  ○ 3 p3       │",
-                " ▾ frontend   0│",
-                "               │",
-            ]
-        );
-    }
-
-    #[test]
-    fn archived_mutes_idle_but_not_blocked() {
-        let pane = |id, status, archived| PaneInfo {
-            id,
-            name: format!("p{id}"),
-            auto_named: true,
-            command: "claude".into(),
-            cwd: "/".into(),
-            rows: 1,
-            cols: 1,
-            agent: Some("claude".into()),
-            status,
-            status_since: 0,
-            rule: None,
-            folder: None,
-            archived,
-            claude_session: None,
-        };
-        let mut view = View::new(super::super::view::Sidebar::default());
-        view.set_panes(
-            vec![
-                pane(1, AgentState::Idle, false),
-                pane(2, AgentState::Idle, true),
-                pane(3, AgentState::Blocked, true),
-            ],
-            vec![],
-        );
-
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 3)).unwrap();
-        terminal
-            .draw(|frame| render_sidebar(frame, frame.area(), &view, 0))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let icon = |row| {
-            let cell = &buffer[(1, row)];
-            (cell.symbol().to_owned(), cell.fg)
-        };
-        assert_eq!(icon(0), ("●".to_owned(), Color::Green));
-        assert_eq!(icon(1), ("☾".to_owned(), MUTED));
-        assert_eq!(icon(2), ("●".to_owned(), Color::Red));
     }
 }
 
@@ -712,4 +524,199 @@ fn render_status_line(frame: &mut Frame, area: Rect, view: &View) {
         },
     };
     frame.render_widget(Paragraph::new(line), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elapsed_uses_largest_whole_unit() {
+        let format = |secs| format_elapsed(Duration::from_secs(secs));
+        assert_eq!(format(0), "0s");
+        assert_eq!(format(59), "59s");
+        assert_eq!(format(60), "1m");
+        assert_eq!(format(3_599), "59m");
+        assert_eq!(format(3_600), "1h");
+        assert_eq!(format(86_399), "23h");
+        assert_eq!(format(86_400 * 3), "3d");
+    }
+
+    fn draw_help(width: u16, height: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render_help(frame, frame.area()))
+            .unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn help_lists_every_action_and_fits_tiny_screens() {
+        let screen = draw_help(80, 30);
+        for (_, rows) in HELP.iter() {
+            for (_, action) in rows.iter() {
+                assert!(screen.contains(action), "{action} missing from:\n{screen}");
+            }
+        }
+        draw_help(3, 2);
+    }
+
+    #[test]
+    fn toast_sits_in_the_bottom_right_corner() {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 4)).unwrap();
+        terminal
+            .draw(|frame| render_toast(frame, frame.area(), "copied"))
+            .unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(12)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "            ",
+                "  ╭────────╮",
+                "  │ copied │",
+                "  ╰────────╯",
+            ]
+        );
+
+        // Too small to fit: draws nothing rather than a clipped box.
+        terminal
+            .draw(|frame| render_toast(frame, Rect::new(0, 0, 6, 4), "copied"))
+            .unwrap();
+        assert!(
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .all(|c| c.symbol() == " ")
+        );
+    }
+
+    #[test]
+    fn selection_reverses_only_the_cells_it_covers() {
+        let area = Rect::new(2, 1, 4, 3);
+        let selection = Selection {
+            anchor: Position::new(3, 0),
+            head: Position::new(1, 1),
+            dragging: false,
+        };
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 5)).unwrap();
+        terminal
+            .draw(|frame| highlight_selection(frame, area, selection))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let reversed: Vec<(u16, u16)> = (0..5)
+            .flat_map(|y| (0..8).map(move |x| (x, y)))
+            .filter(|&(x, y)| buffer[(x, y)].modifier.contains(Modifier::REVERSED))
+            .collect();
+        assert_eq!(reversed, [(5, 1), (2, 2), (3, 2)]);
+    }
+
+    #[test]
+    fn sidebar_shows_folders_after_top_level_panes() {
+        let pane = |id, folder| PaneInfo {
+            id,
+            name: format!("p{id}"),
+            auto_named: true,
+            command: "sh".into(),
+            cwd: "/".into(),
+            rows: 1,
+            cols: 1,
+            agent: None,
+            status: AgentState::Unknown,
+            status_since: 0,
+            rule: None,
+            folder,
+            archived: false,
+            claude_session: None,
+        };
+        let folder = |id, name: &str| FolderInfo {
+            id,
+            name: name.into(),
+            collapsed: false,
+        };
+        let mut view = View::new(super::super::view::Sidebar::default());
+        view.set_panes(
+            vec![pane(1, None), pane(2, Some(10)), pane(3, Some(10))],
+            vec![folder(10, "backend"), folder(20, "frontend")],
+        );
+        view.cycle_focus(1);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 6)).unwrap();
+        terminal
+            .draw(|frame| render_sidebar(frame, frame.area(), &view, 0))
+            .unwrap();
+        let lines: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(16)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                " ○ 1 p1        │",
+                "▌▾ backend    2│",
+                "  ○ 2 p2       │",
+                "  ○ 3 p3       │",
+                " ▾ frontend   0│",
+                "               │",
+            ]
+        );
+    }
+
+    #[test]
+    fn archived_mutes_idle_but_not_blocked() {
+        let pane = |id, status, archived| PaneInfo {
+            id,
+            name: format!("p{id}"),
+            auto_named: true,
+            command: "claude".into(),
+            cwd: "/".into(),
+            rows: 1,
+            cols: 1,
+            agent: Some("claude".into()),
+            status,
+            status_since: 0,
+            rule: None,
+            folder: None,
+            archived,
+            claude_session: None,
+        };
+        let mut view = View::new(super::super::view::Sidebar::default());
+        view.set_panes(
+            vec![
+                pane(1, AgentState::Idle, false),
+                pane(2, AgentState::Idle, true),
+                pane(3, AgentState::Blocked, true),
+            ],
+            vec![],
+        );
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 3)).unwrap();
+        terminal
+            .draw(|frame| render_sidebar(frame, frame.area(), &view, 0))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let icon = |row| {
+            let cell = &buffer[(1, row)];
+            (cell.symbol().to_owned(), cell.fg)
+        };
+        assert_eq!(icon(0), ("●".to_owned(), Color::Green));
+        assert_eq!(icon(1), ("☾".to_owned(), MUTED));
+        assert_eq!(icon(2), ("●".to_owned(), Color::Red));
+    }
 }

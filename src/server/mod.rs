@@ -20,7 +20,6 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use serde_json::json;
@@ -42,7 +41,6 @@ use crate::detect::process;
 use crate::keys;
 use crate::paths;
 use crate::protocol::Event;
-use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
@@ -50,6 +48,23 @@ use crate::protocol::Request;
 use crate::protocol::Response;
 use crate::protocol::ServerMessage;
 use crate::protocol::events;
+use crate::protocol::methods;
+use crate::protocol::params::CreatePaneParams;
+use crate::protocol::params::FolderNameParams;
+use crate::protocol::params::FolderParams;
+use crate::protocol::params::MoveFolderParams;
+use crate::protocol::params::MovePaneParams;
+use crate::protocol::params::PaneParams;
+use crate::protocol::params::ReadFormat;
+use crate::protocol::params::ReadParams;
+use crate::protocol::params::RenameFolderParams;
+use crate::protocol::params::RenamePaneParams;
+use crate::protocol::params::ResizeParams;
+use crate::protocol::params::SendKeysParams;
+use crate::protocol::params::SendTextParams;
+use crate::protocol::params::SetArchivedParams;
+use crate::protocol::params::SetFolderCollapsedParams;
+use crate::protocol::params::WaitParams;
 use crate::protocol::unix_millis;
 use crate::session;
 use crate::session::SavedSession;
@@ -176,7 +191,7 @@ impl Server {
         Ok(Arc::clone(&runtime.terminal))
     }
 
-    fn create_pane(&self, params: CreateParams) -> Result<PaneInfo> {
+    fn create_pane(&self, params: CreatePaneParams) -> Result<PaneInfo> {
         let command = params.command.filter(|c| !c.trim().is_empty());
         let cwd = params
             .cwd
@@ -260,7 +275,7 @@ impl Server {
     }
 
     /// Renames a pane; a missing or blank name returns it to automatic naming.
-    fn rename_pane(&self, params: RenameParams) -> Result<PaneInfo> {
+    fn rename_pane(&self, params: RenamePaneParams) -> Result<PaneInfo> {
         let name = params.name.filter(|name| !name.trim().is_empty());
         let mut inner = self.inner.lock().unwrap();
         let title = inner
@@ -297,7 +312,7 @@ impl Server {
         Ok(info)
     }
 
-    fn move_pane(&self, params: MoveParams) -> Result<Value> {
+    fn move_pane(&self, params: MovePaneParams) -> Result<Value> {
         // Reorder the pane in the shared state.
         let (folder, index) = {
             let mut inner = self.inner.lock().unwrap();
@@ -352,6 +367,20 @@ impl Server {
             .unwrap()
             .state
             .rename_folder(params.folder, &params.name)?;
+        self.emit(
+            events::FOLDER_UPDATED,
+            json!({ "folder": info.id, "info": info }),
+        );
+        Ok(info)
+    }
+
+    fn set_folder_collapsed(&self, params: SetFolderCollapsedParams) -> Result<FolderInfo> {
+        let info = self
+            .inner
+            .lock()
+            .unwrap()
+            .state
+            .set_folder_collapsed(params.folder, params.collapsed)?;
         self.emit(
             events::FOLDER_UPDATED,
             json!({ "folder": info.id, "info": info }),
@@ -538,6 +567,9 @@ impl Server {
             match inner.state.create_folder(&folder.name) {
                 Ok(created) => {
                     folder_ids.insert(folder.id, created.id);
+                    if folder.collapsed {
+                        let _ = inner.state.set_folder_collapsed(created.id, true);
+                    }
                 }
                 Err(err) => eprintln!("aterm: failed to restore folder {:?}: {err}", folder.name),
             }
@@ -662,7 +694,7 @@ async fn handle_client(server: Arc<Server>, stream: UnixStream) {
         };
         let id = request.id;
         match request.method.as_str() {
-            "events.subscribe" => {
+            methods::EVENTS_SUBSCRIBE => {
                 tasks.push(tokio::spawn(forward_events(
                     server.events.subscribe(),
                     tx.clone(),
@@ -670,7 +702,7 @@ async fn handle_client(server: Arc<Server>, stream: UnixStream) {
                 let _ = tx.send(ok_response(id, json!({})));
             }
             // Waiting must not block later requests on the same connection.
-            "agent.wait" => {
+            methods::AGENT_WAIT => {
                 let (server, tx) = (Arc::clone(&server), tx.clone());
                 tasks.push(tokio::spawn(async move {
                     let result = parse(request.params).map(|p| wait_for_status(server, p));
@@ -714,18 +746,18 @@ async fn forward_events(
 
 async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value> {
     match method {
-        "server.ping" => Ok(json!({ "version": env!("CARGO_PKG_VERSION") })),
-        "server.stop" => {
+        methods::SERVER_PING => Ok(json!({ "version": env!("CARGO_PKG_VERSION") })),
+        methods::SERVER_STOP => {
             server.shutdown.notify_one();
             Ok(json!({}))
         }
-        "pane.create" => Ok(json!(server.create_pane(parse(params)?)?)),
-        "pane.list" => Ok(json!(server.inner.lock().unwrap().state.list())),
-        "pane.get" => {
+        methods::PANE_CREATE => Ok(json!(server.create_pane(parse(params)?)?)),
+        methods::PANE_LIST => Ok(json!(server.inner.lock().unwrap().state.list())),
+        methods::PANE_GET => {
             let p: PaneParams = parse(params)?;
             Ok(json!(server.pane_info(p.pane)?))
         }
-        "pane.read" => {
+        methods::PANE_READ => {
             let p: ReadParams = parse(params)?;
             let terminal = server.terminal(p.pane)?;
             Ok(match p.format {
@@ -740,12 +772,12 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
                 }
             })
         }
-        "pane.send_text" => {
+        methods::PANE_SEND_TEXT => {
             let p: SendTextParams = parse(params)?;
             server.write_to_pane(p.pane, p.text.into_bytes()).await?;
             Ok(json!({}))
         }
-        "pane.paste" => {
+        methods::PANE_PASTE => {
             let p: SendTextParams = parse(params)?;
             // Wrap in markers only if this pane's program asked for them.
             let bracketed = server.terminal(p.pane)?.bracketed_paste();
@@ -754,7 +786,7 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
                 .await?;
             Ok(json!({}))
         }
-        "pane.send_keys" => {
+        methods::PANE_SEND_KEYS => {
             let p: SendKeysParams = parse(params)?;
             let application_cursor = server.terminal(p.pane)?.application_cursor();
             let mut bytes = Vec::new();
@@ -767,19 +799,20 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
             server.write_to_pane(p.pane, bytes).await?;
             Ok(json!({}))
         }
-        "pane.resize" => Ok(json!(server.resize_pane(parse(params)?)?)),
-        "pane.rename" => Ok(json!(server.rename_pane(parse(params)?)?)),
-        "pane.set_archived" => Ok(json!(server.set_pane_archived(parse(params)?)?)),
-        "pane.move" => server.move_pane(parse(params)?),
-        "folder.list" => Ok(json!(server.inner.lock().unwrap().state.folders())),
-        "folder.create" => Ok(json!(server.create_folder(parse(params)?)?)),
-        "folder.rename" => Ok(json!(server.rename_folder(parse(params)?)?)),
-        "folder.move" => server.move_folder(parse(params)?),
-        "folder.delete" => {
+        methods::PANE_RESIZE => Ok(json!(server.resize_pane(parse(params)?)?)),
+        methods::PANE_RENAME => Ok(json!(server.rename_pane(parse(params)?)?)),
+        methods::PANE_SET_ARCHIVED => Ok(json!(server.set_pane_archived(parse(params)?)?)),
+        methods::PANE_MOVE => server.move_pane(parse(params)?),
+        methods::FOLDER_LIST => Ok(json!(server.inner.lock().unwrap().state.folders())),
+        methods::FOLDER_CREATE => Ok(json!(server.create_folder(parse(params)?)?)),
+        methods::FOLDER_RENAME => Ok(json!(server.rename_folder(parse(params)?)?)),
+        methods::FOLDER_SET_COLLAPSED => Ok(json!(server.set_folder_collapsed(parse(params)?)?)),
+        methods::FOLDER_MOVE => server.move_folder(parse(params)?),
+        methods::FOLDER_DELETE => {
             server.delete_folder(parse(params)?)?;
             Ok(json!({}))
         }
-        "pane.close" => {
+        methods::PANE_CLOSE => {
             let p: PaneParams = parse(params)?;
             server.close_pane(p.pane)?;
             Ok(json!({}))
@@ -836,119 +869,6 @@ async fn wait_for_status(server: Arc<Server>, params: WaitParams) -> Result<Valu
     }
 }
 
-#[derive(Deserialize)]
-struct PaneParams {
-    pane: PaneId,
-}
-
-#[derive(Deserialize)]
-struct CreateParams {
-    command: Option<String>,
-    cwd: Option<String>,
-    name: Option<String>,
-    rows: Option<u16>,
-    cols: Option<u16>,
-    folder: Option<FolderId>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-enum ReadFormat {
-    #[default]
-    Text,
-    Ansi,
-}
-
-#[derive(Deserialize)]
-struct ReadParams {
-    pane: PaneId,
-    #[serde(default)]
-    format: ReadFormat,
-    lines: Option<usize>,
-    #[serde(default)]
-    scrollback: usize,
-}
-
-#[derive(Deserialize)]
-struct SendTextParams {
-    pane: PaneId,
-    text: String,
-}
-
-#[derive(Deserialize)]
-struct SendKeysParams {
-    pane: PaneId,
-    keys: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct ResizeParams {
-    pane: PaneId,
-    rows: u16,
-    cols: u16,
-}
-
-#[derive(Deserialize)]
-struct RenameParams {
-    pane: PaneId,
-    name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct SetArchivedParams {
-    pane: PaneId,
-    archived: bool,
-}
-
-#[derive(Deserialize)]
-struct MoveParams {
-    pane: PaneId,
-    index: usize,
-
-    /// Absent keeps the pane in its group; `null` is the top level.
-    #[serde(default, deserialize_with = "present")]
-    folder: Option<Option<FolderId>>,
-}
-
-#[derive(Deserialize)]
-struct FolderParams {
-    folder: FolderId,
-}
-
-#[derive(Deserialize)]
-struct FolderNameParams {
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct RenameFolderParams {
-    folder: FolderId,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct MoveFolderParams {
-    folder: FolderId,
-    delta: i32,
-}
-
-/// Wraps a field that is present, even as `null`, in `Some`, so that with
-/// `#[serde(default)]` an absent field is told apart from a `null` one.
-fn present<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-struct WaitParams {
-    pane: PaneId,
-    status: AgentState,
-    timeout_ms: Option<u64>,
-}
-
 fn parse<T: DeserializeOwned>(params: Value) -> Result<T> {
     let params = if params.is_null() { json!({}) } else { params };
     serde_json::from_value(params).context("invalid params")
@@ -1003,7 +923,7 @@ mod tests {
 
     #[test]
     fn move_tells_absent_folder_from_top_level() {
-        let folder = |params| parse::<MoveParams>(params).unwrap().folder;
+        let folder = |params| parse::<MovePaneParams>(params).unwrap().folder;
         assert_eq!(folder(json!({ "pane": 1, "index": 0 })), None);
         assert_eq!(
             folder(json!({ "pane": 1, "index": 0, "folder": null })),
