@@ -24,7 +24,6 @@ use vt100_server as vt;
 use super::history;
 use super::history::EraseScanner;
 use super::history::History;
-use super::hvp::HvpRewriter;
 use crate::protocol::PaneId;
 
 const SCROLLBACK_LINES: usize = 10_000;
@@ -40,9 +39,6 @@ pub struct Terminal {
 
     /// Bumped after every chunk of output; observers compare it to detect change.
     output_seq: AtomicU64,
-
-    /// Translates output vt100 can't parse; only the PTY reader feeds it.
-    rewriter: Mutex<HvpRewriter>,
 
     /// Spots `CSI 3 J`, which must clear `history`; only the PTY reader feeds it.
     erase_scanner: Mutex<EraseScanner>,
@@ -149,15 +145,13 @@ impl Terminal {
                 },
             )),
             output_seq: AtomicU64::new(0),
-            rewriter: Mutex::default(),
             erase_scanner: Mutex::default(),
         }
     }
 
     /// Feeds PTY output in and returns any replies owed to the program.
     fn process(&self, bytes: &[u8]) -> Vec<u8> {
-        let bytes = self.rewriter.lock().unwrap().rewrite(bytes);
-        let erase_ends = self.erase_scanner.lock().unwrap().ends(&bytes);
+        let erase_ends = self.erase_scanner.lock().unwrap().ends(bytes);
         let mut parser = self.parser.lock().unwrap();
         let mut start = 0;
         for end in erase_ends {
@@ -655,6 +649,12 @@ mod tests {
         terminal.process(b"\x1b[2;4fhi\x1b[1;1fok");
         let (_, lines) = terminal.detection_snapshot();
         assert_eq!(lines, vec!["ok", "   hi", ""]);
+
+        // A sequence split across reads still lands.
+        terminal.process(b"\x1b[3;");
+        terminal.process(b"2fyo");
+        let (_, lines) = terminal.detection_snapshot();
+        assert_eq!(lines[2], " yo");
     }
 
     #[test]
