@@ -178,9 +178,50 @@ fn control_byte(c: u8) -> Option<u8> {
     }
 }
 
+/// Bracketed paste (DEC mode 2004) markers.
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Encodes pasted `text` for a pane. `bracketed` is the pane's mode 2004 state.
+/// Programs that enable it, such as Claude Code, expect the paste in markers.
+/// Without them each newline arrives as an Enter and submits early.
+///
+/// Line breaks become `\r`, the byte Enter sends. Control characters except tab
+/// are dropped, so pasted text can't hold an ESC `[201~` that ends the bracket early.
+pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + PASTE_START.len() + PASTE_END.len());
+    if bracketed {
+        out.extend_from_slice(PASTE_START);
+    }
+
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                // Treat CRLF as one line break.
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(b'\r');
+            }
+            '\n' => out.push(b'\r'),
+            '\t' => out.push(b'\t'),
+            // Includes ESC, DEL and the C1 range.
+            c if c.is_control() => {}
+            c => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+
+    if bracketed {
+        out.extend_from_slice(PASTE_END);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::encode;
+    use super::encode_paste;
 
     #[test]
     fn encodes_common_keys() {
@@ -221,5 +262,26 @@ mod tests {
     fn unknown_keys_are_rejected() {
         assert!(encode("hyper-q", false).is_none());
         assert!(encode("ctrl-ab", false).is_none());
+    }
+
+    #[test]
+    fn bracketed_paste_is_wrapped_with_newlines_as_enter() {
+        assert_eq!(
+            encode_paste("one\ntwo\r\nthree", true),
+            b"\x1b[200~one\rtwo\rthree\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn plain_paste_has_no_markers() {
+        assert_eq!(encode_paste("one\ntwo", false), b"one\rtwo");
+    }
+
+    #[test]
+    fn paste_cannot_end_the_bracket_early() {
+        assert_eq!(
+            encode_paste("a\x1b[201~b\x03\u{9b}c", true),
+            b"\x1b[200~a[201~bc\x1b[201~"
+        );
     }
 }

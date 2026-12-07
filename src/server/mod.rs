@@ -778,6 +778,15 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
             server.write_to_pane(p.pane, p.text.into_bytes()).await?;
             Ok(json!({}))
         }
+        methods::PANE_PASTE => {
+            let p: SendTextParams = parse(params)?;
+            // Wrap in markers only if this pane's program asked for them.
+            let bracketed = server.terminal(p.pane)?.bracketed_paste();
+            server
+                .write_to_pane(p.pane, keys::encode_paste(&p.text, bracketed))
+                .await?;
+            Ok(json!({}))
+        }
         methods::PANE_SEND_KEYS => {
             let p: SendKeysParams = parse(params)?;
             let application_cursor = server.terminal(p.pane)?.application_cursor();
