@@ -5,6 +5,8 @@ use std::time::SystemTime;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
+use ratatui::widgets::Block;
+use ratatui::widgets::Borders;
 
 use super::selection::Selection;
 use crate::protocol::FolderId;
@@ -286,6 +288,23 @@ impl View {
         rows
     }
 
+    /// The row drawn at content-relative line `line`, matching the blank
+    /// line `render_sidebar` draws before every folder but the first.
+    pub fn row_at(&self, line: u16) -> Option<Row> {
+        let rows = self.rows();
+        let mut y: u16 = 0;
+        for (index, &row) in rows.iter().enumerate() {
+            if index > 0 && matches!(row, Row::Folder(_)) {
+                y += 1;
+            }
+            if y == line {
+                return Some(row);
+            }
+            y += 1;
+        }
+        None
+    }
+
     /// The highlighted sidebar row: the selected folder, else the focused pane.
     pub fn selected_row(&self) -> Option<Row> {
         self.selected_folder
@@ -320,7 +339,8 @@ impl View {
         }
     }
 
-    fn select(&mut self, row: Row) {
+    /// Selects `row`: a folder highlights it, a pane focuses it.
+    pub fn select(&mut self, row: Row) {
         match row {
             Row::Folder(id) => self.selected_folder = Some(id),
             Row::Pane(id) => {
@@ -376,6 +396,16 @@ pub struct Areas {
 
 /// Height of the status bar, including its top border.
 const STATUS_HEIGHT: u16 = 2;
+
+/// The sidebar's content area, inside the border `render_sidebar` draws
+/// against the pane.
+pub fn sidebar_inner(area: Rect, position: SidebarPosition) -> Rect {
+    let border = match position {
+        SidebarPosition::Left => Borders::RIGHT,
+        SidebarPosition::Bottom => Borders::TOP,
+    };
+    Block::new().borders(border).inner(area)
+}
 
 pub fn areas(screen: Rect, sidebar: &Sidebar) -> Areas {
     let [main, status] =
