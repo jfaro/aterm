@@ -390,9 +390,50 @@ impl Drop for PaneRuntime {
 }
 
 /// The pane's current working directory, read live from `/proc`. `None` if
-/// the process has exited or `/proc` doesn't have the entry (non-Linux).
+/// the process has exited.
+#[cfg(target_os = "linux")]
 pub fn live_cwd(pid: u32) -> Option<PathBuf> {
     std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// The pane's current working directory, read from the kernel via
+/// `proc_pidinfo`. `None` if the process has exited.
+#[cfg(target_os = "macos")]
+pub fn live_cwd(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::uninit();
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_vnodepathinfo>()).ok()?;
+    // SAFETY: `info` points to `size` writable bytes. On success the kernel
+    // fills the whole `proc_vnodepathinfo`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid.try_into().ok()?,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    // The kernel does not promise a NUL, so bound the search by the buffer.
+    let bytes = info.pvi_cdir.vip_path.as_flattened();
+    let bytes = unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let path = &bytes[..end];
+    if path.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+}
+
+/// Other systems have no portable way to read another process's cwd.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn live_cwd(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 fn pump_output(mut reader: Box<dyn Read + Send>, terminal: &Terminal, writer: &PtyWriter) {
@@ -633,6 +674,15 @@ mod tests {
         let snapshot = terminal.ansi(5);
         assert!(snapshot.alternate_screen);
         assert_eq!(snapshot.scrollback, 0);
+    }
+
+    #[test]
+    fn live_cwd_reads_this_process() {
+        let cwd = super::live_cwd(std::process::id()).map(|p| p.canonicalize().unwrap());
+        assert_eq!(
+            cwd,
+            Some(std::env::current_dir().unwrap().canonicalize().unwrap())
+        );
     }
 
     #[test]
