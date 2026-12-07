@@ -134,6 +134,7 @@ struct App {
     view: View,
     screen_area: Rect,
     pane_area: Rect,
+    sidebar_area: Rect,
     list_dirty: bool,
     screen_dirty: bool,
     quit: bool,
@@ -146,6 +147,7 @@ impl App {
             view: View::new(sidebar),
             screen_area: Rect::default(),
             pane_area: Rect::default(),
+            sidebar_area: Rect::default(),
             list_dirty: true,
             screen_dirty: true,
             quit: false,
@@ -299,11 +301,15 @@ impl App {
             MouseEventKind::ScrollUp => self.on_wheel(true, position).await,
             MouseEventKind::ScrollDown => self.on_wheel(false, position).await,
             MouseEventKind::Down(MouseButton::Left) => {
-                self.view.selection = self
-                    .view
-                    .focused
-                    .and(self.pane_cell(position))
-                    .map(Selection::start);
+                if let Some(row) = self.sidebar_row(position) {
+                    self.change_focus(|view| view.select(row));
+                } else {
+                    self.view.selection = self
+                        .view
+                        .focused
+                        .and(self.pane_cell(position))
+                        .map(Selection::start);
+                }
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let head = self.clamped_pane_cell(position);
@@ -316,6 +322,14 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => self.finish_selection(),
             _ => {}
         }
+    }
+
+    /// The sidebar row at screen `position`, if it is over the sidebar.
+    fn sidebar_row(&self, position: Position) -> Option<view::Row> {
+        self.sidebar_area
+            .contains(position)
+            .then(|| self.view.row_at(position.y - self.sidebar_area.y))
+            .flatten()
     }
 
     /// The pane-relative cell at screen `position`, if it is over the pane.
@@ -526,7 +540,9 @@ impl App {
 
     /// Recomputes the pane area after the screen or sidebar changed, resizing every pane to fit.
     fn relayout(&mut self) {
-        let pane_area = areas(self.screen_area, &self.view.sidebar).pane;
+        let areas = areas(self.screen_area, &self.view.sidebar);
+        self.sidebar_area = view::sidebar_inner(areas.sidebar, self.view.sidebar.position);
+        let pane_area = areas.pane;
         if pane_area != self.pane_area {
             self.pane_area = pane_area;
             self.view.selection = None;

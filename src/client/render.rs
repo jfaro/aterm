@@ -243,7 +243,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, view: &View, now_ms: u64) {
     let block = Block::new()
         .borders(border)
         .border_style(Style::new().fg(MUTED));
-    let inner = block.inner(area);
+    let inner = super::view::sidebar_inner(area, view.sidebar.position);
     frame.render_widget(block, area);
 
     let selected = view.selected_row();
