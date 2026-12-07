@@ -221,6 +221,11 @@ impl Terminal {
         self.parser.lock().unwrap().screen().application_cursor()
     }
 
+    /// Whether the program enabled bracketed paste (DEC mode 2004).
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.lock().unwrap().screen().bracketed_paste()
+    }
+
     fn resize(&self, rows: u16, cols: u16) {
         // Rows pushed off the top by a shrink go to the history.
         self.parser
@@ -673,5 +678,29 @@ mod tests {
 
         let (_, lines) = terminal.detection_snapshot();
         assert_eq!(lines, vec!["three", "four"]);
+    }
+
+    #[test]
+    fn paste_follows_the_pane_bracketed_mode() {
+        // The same path pane.paste uses: the pane's mode 2004 flag plus encode_paste.
+        let terminal = Terminal::new(2, 20);
+        let text = "one\ntwo";
+
+        assert_eq!(
+            crate::keys::encode_paste(text, terminal.bracketed_paste()),
+            b"one\rtwo"
+        );
+
+        terminal.process(b"\x1b[?2004h");
+        assert_eq!(
+            crate::keys::encode_paste(text, terminal.bracketed_paste()),
+            b"\x1b[200~one\rtwo\x1b[201~"
+        );
+
+        terminal.process(b"\x1b[?2004l");
+        assert_eq!(
+            crate::keys::encode_paste(text, terminal.bracketed_paste()),
+            b"one\rtwo"
+        );
     }
 }

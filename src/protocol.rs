@@ -159,6 +159,7 @@ pub mod methods {
     pub const PANE_GET: &str = "pane.get";
     pub const PANE_READ: &str = "pane.read";
     pub const PANE_SEND_TEXT: &str = "pane.send_text";
+    pub const PANE_PASTE: &str = "pane.paste";
     pub const PANE_SEND_KEYS: &str = "pane.send_keys";
     pub const PANE_RESIZE: &str = "pane.resize";
     pub const PANE_RENAME: &str = "pane.rename";
