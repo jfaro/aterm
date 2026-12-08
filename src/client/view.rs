@@ -165,6 +165,9 @@ pub struct View {
     /// Pane shown and receiving keys.
     pub focused: Option<PaneId>,
 
+    /// Panes focused before `focused`, least recent first, each at most once.
+    focus_history: Vec<PaneId>,
+
     /// Folder whose sidebar row is selected; while `None`, the focused pane's row is.
     pub selected_folder: Option<FolderId>,
 
@@ -202,6 +205,7 @@ impl View {
             panes: Vec::new(),
             folders: Vec::new(),
             focused: None,
+            focus_history: Vec::new(),
             selected_folder: None,
             screen: vt100::Parser::new(1, 1, 0),
             screen_pane: None,
@@ -230,10 +234,8 @@ impl View {
     /// focus moved.
     pub fn set_panes(&mut self, panes: Vec<PaneInfo>, folders: Vec<FolderInfo>) -> bool {
         let previous = self.focused;
+        let fallback = previous.and_then(|id| self.neighbor(id));
         let still_there = previous.is_some_and(|id| panes.iter().any(|p| p.id == id));
-        if !still_there {
-            self.focused = panes.first().map(|p| p.id);
-        }
         // Offers to clean up a folder that just lost its last pane, however
         // that happened: an explicit close, a shell exiting, or a crash.
         // Skipped outside Normal mode so an active prompt or dialog is never
@@ -254,6 +256,15 @@ impl View {
         }
         self.panes = panes;
         self.folders = folders;
+        let exists = |id: PaneId| self.panes.iter().any(|pane| pane.id == id);
+        self.focus_history.retain(|&id| exists(id));
+        if !still_there {
+            self.focused = self
+                .focus_history
+                .pop()
+                .or_else(|| fallback.filter(|&id| exists(id)))
+                .or_else(|| self.panes.first().map(|pane| pane.id));
+        }
         if self.selected_folder().is_none() {
             self.selected_folder = None;
         }
@@ -327,6 +338,32 @@ impl View {
         self.select(rows[next]);
     }
 
+    /// Records a focus change: the pane losing focus becomes the most recent
+    /// entry in `focus_history`.
+    pub fn focus_pane(&mut self, id: PaneId) {
+        if let Some(previous) = self.focused
+            && previous != id
+        {
+            self.focus_history.retain(|&other| other != previous);
+            self.focus_history.push(previous);
+        }
+        self.focused = Some(id);
+    }
+
+    /// The pane next to `id` in sidebar order, or the one before it at the end.
+    /// Includes panes in collapsed folders.
+    fn neighbor(&self, id: PaneId) -> Option<PaneId> {
+        let mut order = self.group(None);
+        for folder in &self.folders {
+            order.extend(self.group(Some(folder.id)));
+        }
+        let index = order.iter().position(|&other| other == id)?;
+        order
+            .get(index + 1)
+            .or_else(|| index.checked_sub(1).and_then(|before| order.get(before)))
+            .copied()
+    }
+
     /// Focuses the `index`th pane in sidebar order, skipping folder rows.
     pub fn focus_index(&mut self, index: usize) {
         let pane = self
@@ -345,7 +382,7 @@ impl View {
             Row::Folder(id) => self.selected_folder = Some(id),
             Row::Pane(id) => {
                 self.selected_folder = None;
-                self.focused = Some(id);
+                self.focus_pane(id);
             }
         }
     }
@@ -726,8 +763,29 @@ mod focus_after_close_tests {
     #[test]
     fn without_history_the_next_pane_in_the_sidebar_takes_focus() {
         let mut view = view_with(&[1, 2, 3]);
-        focus(&mut view, 2);
-        close(&mut view, 2);
-        assert_eq!(view.focused, Some(3));
+        close(&mut view, 1);
+        assert_eq!(view.focused, Some(2));
+    }
+
+    #[test]
+    fn without_history_the_last_pane_falls_back_to_the_one_before_it() {
+        let mut view = view_with(&[1, 2, 3]);
+        focus(&mut view, 3);
+        // Focusing 3 recorded 1; drop it to model a client that started on 3.
+        view.focus_history.clear();
+        close(&mut view, 3);
+        assert_eq!(view.focused, Some(2));
+    }
+
+    #[test]
+    fn history_skips_panes_that_closed_in_the_meantime() {
+        let mut view = view_with(&[1, 2, 3, 4]);
+        for id in [2, 3, 4] {
+            focus(&mut view, id);
+        }
+        close(&mut view, 3);
+        assert_eq!(view.focused, Some(4));
+        close(&mut view, 4);
+        assert_eq!(view.focused, Some(2));
     }
 }

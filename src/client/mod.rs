@@ -670,7 +670,7 @@ impl App {
             .await
         {
             Ok(info) => {
-                self.view.focused = Some(info.id);
+                self.view.focus_pane(info.id);
                 self.view.selected_folder = None;
                 self.list_dirty = true;
                 self.screen_dirty = true;
