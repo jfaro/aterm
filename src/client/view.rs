@@ -665,3 +665,69 @@ mod tests {
         assert_eq!(SidebarPosition::Bottom.toggle(), SidebarPosition::Left);
     }
 }
+
+#[cfg(test)]
+mod focus_after_close_tests {
+    use super::*;
+    use crate::detect::AgentState;
+
+    fn pane(id: PaneId) -> PaneInfo {
+        PaneInfo {
+            id,
+            name: format!("p{id}"),
+            auto_named: true,
+            command: "sh".into(),
+            cwd: "/".into(),
+            rows: 1,
+            cols: 1,
+            agent: None,
+            status: AgentState::Unknown,
+            status_since: 0,
+            rule: None,
+            folder: None,
+            archived: false,
+            claude_session: None,
+        }
+    }
+
+    fn view_with(ids: &[PaneId]) -> View {
+        let mut view = View::new(Sidebar::default());
+        view.set_panes(ids.iter().map(|&id| pane(id)).collect(), vec![]);
+        view
+    }
+
+    fn focus(view: &mut View, id: PaneId) {
+        view.select(Row::Pane(id));
+    }
+
+    fn close(view: &mut View, id: PaneId) {
+        let panes = view.panes.iter().filter(|p| p.id != id).cloned().collect();
+        view.set_panes(panes, vec![]);
+    }
+
+    #[test]
+    fn closing_the_focused_pane_returns_to_the_previously_focused_pane() {
+        let mut view = view_with(&[1, 2, 3, 4]);
+        for id in [3, 4] {
+            focus(&mut view, id);
+        }
+        close(&mut view, 4);
+        assert_eq!(view.focused, Some(3));
+    }
+
+    #[test]
+    fn closing_a_pane_that_is_not_focused_keeps_focus() {
+        let mut view = view_with(&[1, 2, 3]);
+        focus(&mut view, 2);
+        close(&mut view, 1);
+        assert_eq!(view.focused, Some(2));
+    }
+
+    #[test]
+    fn without_history_the_next_pane_in_the_sidebar_takes_focus() {
+        let mut view = view_with(&[1, 2, 3]);
+        focus(&mut view, 2);
+        close(&mut view, 2);
+        assert_eq!(view.focused, Some(3));
+    }
+}
