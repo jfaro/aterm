@@ -338,8 +338,7 @@ impl View {
         self.select(rows[next]);
     }
 
-    /// Records a focus change: the pane losing focus becomes the most recent
-    /// entry in `focus_history`.
+    /// Focuses `id`, remembering the pane that loses focus.
     pub fn focus_pane(&mut self, id: PaneId) {
         if let Some(previous) = self.focused
             && previous != id
@@ -351,17 +350,22 @@ impl View {
     }
 
     /// The pane next to `id` in sidebar order, or the one before it at the end.
-    /// Includes panes in collapsed folders.
+    /// Visible panes come first; panes in collapsed folders only when no
+    /// visible pane is left beside it.
     fn neighbor(&self, id: PaneId) -> Option<PaneId> {
-        let mut order = self.group(None);
+        let visible: Vec<PaneId> = self
+            .rows()
+            .into_iter()
+            .filter_map(|row| match row {
+                Row::Pane(id) => Some(id),
+                Row::Folder(_) => None,
+            })
+            .collect();
+        let mut all = self.group(None);
         for folder in &self.folders {
-            order.extend(self.group(Some(folder.id)));
+            all.extend(self.group(Some(folder.id)));
         }
-        let index = order.iter().position(|&other| other == id)?;
-        order
-            .get(index + 1)
-            .or_else(|| index.checked_sub(1).and_then(|before| order.get(before)))
-            .copied()
+        beside(&visible, id).or_else(|| beside(&all, id))
     }
 
     /// Focuses the `index`th pane in sidebar order, skipping folder rows.
@@ -433,6 +437,15 @@ pub struct Areas {
 
 /// Height of the status bar, including its top border.
 const STATUS_HEIGHT: u16 = 2;
+
+/// The entry after `id` in `order`, or the one before it when `id` is last.
+fn beside(order: &[PaneId], id: PaneId) -> Option<PaneId> {
+    let index = order.iter().position(|&other| other == id)?;
+    order
+        .get(index + 1)
+        .or_else(|| index.checked_sub(1).and_then(|before| order.get(before)))
+        .copied()
+}
 
 /// The sidebar's content area, inside the border `render_sidebar` draws
 /// against the pane.
@@ -701,31 +714,6 @@ mod tests {
         assert_eq!(SidebarPosition::Left.toggle(), SidebarPosition::Bottom);
         assert_eq!(SidebarPosition::Bottom.toggle(), SidebarPosition::Left);
     }
-}
-
-#[cfg(test)]
-mod focus_after_close_tests {
-    use super::*;
-    use crate::detect::AgentState;
-
-    fn pane(id: PaneId) -> PaneInfo {
-        PaneInfo {
-            id,
-            name: format!("p{id}"),
-            auto_named: true,
-            command: "sh".into(),
-            cwd: "/".into(),
-            rows: 1,
-            cols: 1,
-            agent: None,
-            status: AgentState::Unknown,
-            status_since: 0,
-            rule: None,
-            folder: None,
-            archived: false,
-            claude_session: None,
-        }
-    }
 
     fn view_with(ids: &[PaneId]) -> View {
         let mut view = View::new(Sidebar::default());
@@ -771,8 +759,7 @@ mod focus_after_close_tests {
     fn without_history_the_last_pane_falls_back_to_the_one_before_it() {
         let mut view = view_with(&[1, 2, 3]);
         focus(&mut view, 3);
-        // Focusing 3 recorded 1; drop it to model a client that started on 3.
-        view.focus_history.clear();
+        close(&mut view, 1);
         close(&mut view, 3);
         assert_eq!(view.focused, Some(2));
     }
@@ -787,5 +774,21 @@ mod focus_after_close_tests {
         assert_eq!(view.focused, Some(4));
         close(&mut view, 4);
         assert_eq!(view.focused, Some(2));
+    }
+
+    #[test]
+    fn without_history_a_visible_neighbor_beats_one_in_a_collapsed_folder() {
+        // Sidebar order: pane 1, collapsed folder 10 (pane 2), folder 20 (pane 3).
+        let mut view = View::new(Sidebar::default());
+        let collapsed = FolderInfo {
+            collapsed: true,
+            ..folder(10)
+        };
+        view.set_panes(
+            vec![pane(1), in_folder(2, 10), in_folder(3, 20)],
+            vec![collapsed, folder(20)],
+        );
+        close(&mut view, 1);
+        assert_eq!(view.focused, Some(3));
     }
 }
