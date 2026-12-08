@@ -165,9 +165,6 @@ pub struct View {
     /// Pane shown and receiving keys.
     pub focused: Option<PaneId>,
 
-    /// Panes focused before `focused`, least recent first, each at most once.
-    focus_history: Vec<PaneId>,
-
     /// Folder whose sidebar row is selected; while `None`, the focused pane's row is.
     pub selected_folder: Option<FolderId>,
 
@@ -205,7 +202,6 @@ impl View {
             panes: Vec::new(),
             folders: Vec::new(),
             focused: None,
-            focus_history: Vec::new(),
             selected_folder: None,
             screen: vt100::Parser::new(1, 1, 0),
             screen_pane: None,
@@ -256,13 +252,10 @@ impl View {
         }
         self.panes = panes;
         self.folders = folders;
-        let exists = |id: PaneId| self.panes.iter().any(|pane| pane.id == id);
-        self.focus_history.retain(|&id| exists(id));
         if !still_there {
-            self.focused = self
-                .focus_history
-                .pop()
-                .or_else(|| fallback.filter(|&id| exists(id)))
+            let exists = |id: &PaneId| self.panes.iter().any(|pane| pane.id == *id);
+            self.focused = fallback
+                .filter(exists)
                 .or_else(|| self.panes.first().map(|pane| pane.id));
         }
         if self.selected_folder().is_none() {
@@ -338,18 +331,7 @@ impl View {
         self.select(rows[next]);
     }
 
-    /// Focuses `id`, remembering the pane that loses focus.
-    pub fn focus_pane(&mut self, id: PaneId) {
-        if let Some(previous) = self.focused
-            && previous != id
-        {
-            self.focus_history.retain(|&other| other != previous);
-            self.focus_history.push(previous);
-        }
-        self.focused = Some(id);
-    }
-
-    /// The pane next to `id` in sidebar order, or the one before it at the end.
+    /// The pane above `id` in sidebar order, or the one below it when `id` is first.
     /// Visible panes come first; panes in collapsed folders only when no
     /// visible pane is left beside it.
     fn neighbor(&self, id: PaneId) -> Option<PaneId> {
@@ -365,7 +347,7 @@ impl View {
         for folder in &self.folders {
             all.extend(self.group(Some(folder.id)));
         }
-        beside(&visible, id).or_else(|| beside(&all, id))
+        above(&visible, id).or_else(|| above(&all, id))
     }
 
     /// Focuses the `index`th pane in sidebar order, skipping folder rows.
@@ -386,7 +368,7 @@ impl View {
             Row::Folder(id) => self.selected_folder = Some(id),
             Row::Pane(id) => {
                 self.selected_folder = None;
-                self.focus_pane(id);
+                self.focused = Some(id);
             }
         }
     }
@@ -438,12 +420,13 @@ pub struct Areas {
 /// Height of the status bar, including its top border.
 const STATUS_HEIGHT: u16 = 2;
 
-/// The entry after `id` in `order`, or the one before it when `id` is last.
-fn beside(order: &[PaneId], id: PaneId) -> Option<PaneId> {
+/// The entry before `id` in `order`, or the one after it when `id` is first.
+fn above(order: &[PaneId], id: PaneId) -> Option<PaneId> {
     let index = order.iter().position(|&other| other == id)?;
-    order
-        .get(index + 1)
-        .or_else(|| index.checked_sub(1).and_then(|before| order.get(before)))
+    index
+        .checked_sub(1)
+        .and_then(|before| order.get(before))
+        .or_else(|| order.get(index + 1))
         .copied()
 }
 
@@ -731,13 +714,18 @@ mod tests {
     }
 
     #[test]
-    fn closing_the_focused_pane_returns_to_the_previously_focused_pane() {
+    fn closing_the_focused_pane_focuses_the_pane_above_it() {
         let mut view = view_with(&[1, 2, 3, 4]);
-        for id in [3, 4] {
-            focus(&mut view, id);
-        }
-        close(&mut view, 4);
-        assert_eq!(view.focused, Some(3));
+        focus(&mut view, 3);
+        close(&mut view, 3);
+        assert_eq!(view.focused, Some(2));
+    }
+
+    #[test]
+    fn closing_the_top_pane_focuses_the_pane_below_it() {
+        let mut view = view_with(&[1, 2, 3]);
+        close(&mut view, 1);
+        assert_eq!(view.focused, Some(2));
     }
 
     #[test]
@@ -749,45 +737,17 @@ mod tests {
     }
 
     #[test]
-    fn without_history_the_next_pane_in_the_sidebar_takes_focus() {
-        let mut view = view_with(&[1, 2, 3]);
-        close(&mut view, 1);
-        assert_eq!(view.focused, Some(2));
-    }
-
-    #[test]
-    fn without_history_the_last_pane_falls_back_to_the_one_before_it() {
-        let mut view = view_with(&[1, 2, 3]);
-        focus(&mut view, 3);
-        close(&mut view, 1);
-        close(&mut view, 3);
-        assert_eq!(view.focused, Some(2));
-    }
-
-    #[test]
-    fn history_skips_panes_that_closed_in_the_meantime() {
-        let mut view = view_with(&[1, 2, 3, 4]);
-        for id in [2, 3, 4] {
-            focus(&mut view, id);
-        }
-        close(&mut view, 3);
-        assert_eq!(view.focused, Some(4));
-        close(&mut view, 4);
-        assert_eq!(view.focused, Some(2));
-    }
-
-    #[test]
-    fn without_history_a_visible_neighbor_beats_one_in_a_collapsed_folder() {
-        // Sidebar order: pane 1, collapsed folder 10 (pane 2), folder 20 (pane 3).
+    fn a_visible_neighbor_beats_one_in_a_collapsed_folder() {
         let mut view = View::new(Sidebar::default());
         let collapsed = FolderInfo {
             collapsed: true,
             ..folder(10)
         };
         view.set_panes(
-            vec![pane(1), in_folder(2, 10), in_folder(3, 20)],
+            vec![in_folder(2, 10), pane(1), in_folder(3, 20)],
             vec![collapsed, folder(20)],
         );
+        focus(&mut view, 1);
         close(&mut view, 1);
         assert_eq!(view.focused, Some(3));
     }
