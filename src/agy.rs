@@ -9,6 +9,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::agent::SessionId;
+use crate::shell::shell_join;
+use crate::shell::shell_split;
 
 /// `agy`'s data directory: `ANTIGRAVITY_APP_DATA_DIR`, else
 /// `~/.gemini/antigravity-cli`.
@@ -145,26 +147,128 @@ fn open_paths(_pid: i32) -> Vec<PathBuf> {
     Vec::new()
 }
 
+const CONVERSATION_FLAGS: [&str; 3] = ["c", "continue", "new-project"];
+
+const CONVERSATION_VALUE_FLAGS: [&str; 8] = [
+    "r",
+    "resume",
+    "conversation",
+    "i",
+    "prompt-interactive",
+    "p",
+    "print",
+    "prompt",
+];
+
+const BOOLEAN_FLAGS: [&str; 5] = [
+    "dangerously-skip-permissions",
+    "disable-slash-commands",
+    "remote-agent",
+    "remote-control",
+    "sandbox",
+];
+
+const KEPT_VALUE_FLAGS: [&str; 12] = [
+    "model",
+    "effort",
+    "mode",
+    "add-dir",
+    "agent",
+    "project",
+    "settings",
+    "log-file",
+    "input-format",
+    "output-format",
+    "json-schema",
+    "print-timeout",
+];
+
 /// Command that brings back an `agy` pane's own conversation.
 ///
+/// The launch flags in `pane_command` are kept, minus any that select a
+/// conversation or carry a prompt, and minus positional prompt arguments. A `pane_command` that is not an `agy` invocation (such as
+/// `shell`, when `agy` was typed into a shell) restores plain `agy`.
+///
 /// - Known id with a conversation file: `--resume` it, keeping the same id.
-/// - Known id without one (never prompted): plain `agy`, since `--resume`
-///   would fail on a missing conversation and close the pane.
-/// - Unknown id (session saved before ids were tracked): `--continue`, the
-///   most recent conversation.
-pub fn restore_command(data_dir: &Path, session: Option<&SessionId>) -> String {
-    let Some(id) = session else {
-        return "agy --continue".to_owned();
-    };
-    if data_dir
-        .join("conversations")
-        .join(format!("{id}.db"))
-        .is_file()
+/// - Otherwise no conversation flag: `--continue` would match an ancestor
+///   workspace's conversation and hijack an unrelated one.
+pub fn restore_command(data_dir: &Path, session: Option<&SessionId>, pane_command: &str) -> String {
+    let mut argv = launch_argv(pane_command);
+    if let Some(id) = session
+        && data_dir
+            .join("conversations")
+            .join(format!("{id}.db"))
+            .is_file()
     {
-        format!("agy --resume {id}")
-    } else {
-        "agy".to_owned()
+        argv.insert(1, "--resume".to_owned());
+        argv.insert(2, id.to_string());
     }
+    shell_join(&argv)
+}
+
+fn launch_argv(pane_command: &str) -> Vec<String> {
+    let plain = || vec!["agy".to_owned()];
+    let Some(words) = shell_split(pane_command) else {
+        return plain();
+    };
+    let Some((program, args)) = words.split_first() else {
+        return plain();
+    };
+    if Path::new(program).file_name() != Some("agy".as_ref()) {
+        return plain();
+    }
+
+    let mut argv = vec![program.clone()];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(name) = flag_name(arg) else {
+            continue;
+        };
+        let has_value = arg.contains('=');
+        if CONVERSATION_FLAGS.contains(&name) {
+            continue;
+        }
+        if CONVERSATION_VALUE_FLAGS.contains(&name) {
+            if !has_value {
+                args.next();
+            }
+            continue;
+        }
+        if is_attached_short_value(arg) {
+            continue;
+        }
+        argv.push(arg.clone());
+        if !has_value
+            && !BOOLEAN_FLAGS.contains(&name)
+            && let Some(value) = args.next()
+        {
+            argv.push(value.clone());
+        }
+    }
+    argv
+}
+
+/// The flag name of `arg` without leading dashes or `=value`. `None` for a
+/// positional argument.
+fn flag_name(arg: &str) -> Option<&str> {
+    let name = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    Some(name.split_once('=').map_or(name, |(name, _)| name))
+}
+
+/// `-r<id>`, `-p<text>` or `-i<text>`: a short value flag with its value
+/// attached.
+fn is_attached_short_value(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+    !rest.starts_with('-')
+        && rest.len() > 1
+        && ["r", "p", "i"].iter().any(|flag| rest.starts_with(flag))
+        && !KEPT_VALUE_FLAGS.contains(&name)
 }
 
 #[cfg(test)]
@@ -199,17 +303,124 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn restore_with_db(test: &str, session: &str, pane_command: &str) -> String {
+        let dir = temp_data(test);
+        std::fs::write(dir.join(format!("conversations/{A}.db")), "").unwrap();
+        let restored = restore_command(&dir, Some(&id(session)), pane_command);
+        std::fs::remove_dir_all(&dir).unwrap();
+        restored
+    }
+
     #[test]
-    fn restore_resumes_each_panes_own_conversation() {
-        let dir = temp_data("restore");
+    fn restore_keeps_launch_flags_and_resumes_own_conversation() {
+        assert_eq!(
+            restore_with_db(
+                "flags",
+                A,
+                "agy --model gemini-4-neon-low --dangerously-skip-permissions"
+            ),
+            format!("agy --resume {A} --model gemini-4-neon-low --dangerously-skip-permissions")
+        );
+    }
+
+    #[test]
+    fn restore_replaces_conversation_flags() {
+        let stale = "00000000-0000-4000-8000-000000000000";
+        assert_eq!(
+            restore_with_db(
+                "replace",
+                A,
+                &format!("agy -c --resume {stale} --model gemini-4-neon-high")
+            ),
+            format!("agy --resume {A} --model gemini-4-neon-high")
+        );
+        assert_eq!(
+            restore_with_db(
+                "equals",
+                A,
+                &format!("agy --conversation={stale} --add-dir '/tmp/my dir'")
+            ),
+            format!("agy --resume {A} --add-dir '/tmp/my dir'")
+        );
+    }
+
+    #[test]
+    fn restore_without_conversation_file_never_continues() {
+        let dir = temp_data("no-file");
+        let command = "agy --model gemini-4-neon-low";
+
+        assert_eq!(restore_command(&dir, None, command), command);
+        assert_eq!(restore_command(&dir, Some(&id(B)), command), command);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restore_from_shell_pane_launches_plain_agy() {
+        let dir = temp_data("shell");
         std::fs::write(dir.join(format!("conversations/{A}.db")), "").unwrap();
 
         assert_eq!(
-            restore_command(&dir, Some(&id(A))),
+            restore_command(&dir, Some(&id(A)), "shell"),
             format!("agy --resume {A}")
         );
-        assert_eq!(restore_command(&dir, Some(&id(B))), "agy");
-        assert_eq!(restore_command(&dir, None), "agy --continue");
+        assert_eq!(restore_command(&dir, None, "shell"), "agy");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restore_drops_prompts_and_terminator_but_keeps_flag_values() {
+        for (command, kept) in [
+            (
+                "agy --model gemini-4-neon-low -- \"fix bug\"",
+                "--model gemini-4-neon-low",
+            ),
+            (
+                "agy --dangerously-skip-permissions \"fix bug\"",
+                "--dangerously-skip-permissions",
+            ),
+            (
+                "agy --effort high \"fix bug\" --sandbox",
+                "--effort high --sandbox",
+            ),
+        ] {
+            assert_eq!(
+                restore_with_db("prompt", A, command),
+                format!("agy --resume {A} {kept}"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_strips_prompt_and_conversation_forms() {
+        for command in [
+            "agy -i \"fix bug\"",
+            "agy --prompt-interactive=\"fix bug\"",
+            "agy -p hi",
+            "agy --continue=true",
+            "agy -resume old",
+            "agy -rOLD",
+        ] {
+            assert_eq!(
+                restore_with_db("strip", A, command),
+                format!("agy --resume {A}"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_falls_back_to_plain_agy_for_shell_syntax() {
+        for command in [
+            "agy --model x && echo hi",
+            "agy --add-dir $HOME/p",
+            "FOO=1 agy --model x",
+        ] {
+            assert_eq!(
+                restore_with_db("syntax", A, command),
+                format!("agy --resume {A}"),
+                "{command}"
+            );
+        }
     }
 }

@@ -10,6 +10,7 @@ mod protocol;
 mod rpc;
 mod server;
 mod session;
+mod shell;
 
 use std::process::ExitCode;
 
