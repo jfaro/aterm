@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -24,6 +25,8 @@ use vt100_server as vt;
 use super::history;
 use super::history::EraseScanner;
 use super::history::History;
+use super::sync::ChunkKind;
+use super::sync::SyncBuffer;
 use super::tabs::TabMove;
 use super::tabs::TabScanner;
 use crate::protocol::PaneId;
@@ -31,6 +34,13 @@ use crate::protocol::PaneId;
 const SCROLLBACK_LINES: usize = 10_000;
 
 pub type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+#[derive(Default)]
+struct InputState {
+    sync: SyncBuffer,
+    erase_scanner: EraseScanner,
+    tab_scanner: TabScanner,
+}
 
 /// Emulated terminal state of one pane. Shared between the PTY reader thread
 /// (which feeds it) and the server (which reads snapshots from it).
@@ -42,12 +52,9 @@ pub struct Terminal {
     /// Bumped after every chunk of output; observers compare it to detect change.
     output_seq: AtomicU64,
 
-    /// Spots `CSI 3 J`, which must clear `history`; only the PTY reader feeds it.
-    erase_scanner: Mutex<EraseScanner>,
-
-    /// Spots `CSI n I` and `CSI n Z`, which vt100 ignores; only the PTY reader
-    /// feeds it.
-    tab_scanner: Mutex<TabScanner>,
+    /// Input stream scanners and synchronized-output buffer. Lock order: always
+    /// acquire `input` before `parser`, never `parser` before `input`.
+    input: Mutex<InputState>,
 }
 
 /// Something to do to the emulator just past a sequence vt100 doesn't fully
@@ -66,6 +73,9 @@ struct TerminalCallbacks {
 
     /// Reused buffer for the row being added to `history`.
     row_text: String,
+
+    /// Whether DEC synchronized output (mode 2026) is currently set.
+    sync_active: bool,
 }
 
 impl vt::Callbacks for TerminalCallbacks {
@@ -89,25 +99,53 @@ impl vt::Callbacks for TerminalCallbacks {
         &mut self,
         screen: &mut vt::Screen,
         i1: Option<u8>,
-        _i2: Option<u8>,
+        i2: Option<u8>,
         params: &[&[u16]],
         c: char,
     ) {
         let first_param = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
-        match (i1, c, first_param) {
+        match (i1, i2, c, first_param) {
             // Device status report: cursor position (1-based).
-            (None, 'n', 6) => {
+            (None, None, 'n', 6) => {
                 let (row, col) = screen.cursor_position();
                 self.replies
                     .extend(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
             }
             // Device status report: terminal OK.
-            (None, 'n', 5) => self.replies.extend(b"\x1b[0n"),
+            (None, None, 'n', 5) => self.replies.extend(b"\x1b[0n"),
             // Primary device attributes: claim a VT220-class terminal.
-            (None, 'c', 0) => self.replies.extend(b"\x1b[?62;22c"),
+            (None, None, 'c', 0) => self.replies.extend(b"\x1b[?62;22c"),
+            // DEC synchronized output (mode 2026).
+            (Some(b'?'), None, 'h', 2026) => self.sync_active = true,
+            (Some(b'?'), None, 'l', 2026) => self.sync_active = false,
+            // DECRQM: request DEC private mode status.
+            (Some(b'?'), Some(b'$'), 'p', mode) => {
+                let status = dec_mode_status(screen, mode, self.sync_active);
+                self.replies
+                    .extend(format!("\x1b[?{mode};{status}$y").into_bytes());
+            }
             _ => {}
         }
     }
+}
+
+/// DECRQM status code for a DEC private mode: `1` set, `2` reset, `0` unrecognized.
+fn dec_mode_status(screen: &vt::Screen, mode: u16, sync_active: bool) -> u8 {
+    let set = match mode {
+        1 => screen.application_cursor(),
+        9 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::Press,
+        25 => !screen.hide_cursor(),
+        47 | 1049 => screen.alternate_screen(),
+        1000 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::PressRelease,
+        1002 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::ButtonMotion,
+        1003 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::AnyMotion,
+        1005 => screen.mouse_protocol_encoding() == vt::MouseProtocolEncoding::Utf8,
+        1006 => screen.mouse_protocol_encoding() == vt::MouseProtocolEncoding::Sgr,
+        2004 => screen.bracketed_paste(),
+        2026 => sync_active,
+        _ => return 0,
+    };
+    if set { 1 } else { 2 }
 }
 
 /// Whether the row after `row` starts a new line rather than continuing a soft
@@ -155,28 +193,91 @@ impl Terminal {
                     replies: Vec::new(),
                     history: History::new(SCROLLBACK_LINES),
                     row_text: String::new(),
+                    sync_active: false,
                 },
             )),
             output_seq: AtomicU64::new(0),
-            erase_scanner: Mutex::default(),
-            tab_scanner: Mutex::default(),
+            input: Mutex::default(),
         }
     }
 
     /// Feeds PTY output in and returns any replies owed to the program.
     fn process(&self, bytes: &[u8]) -> Vec<u8> {
-        let mut fixups: Vec<(usize, Fixup)> = self
-            .erase_scanner
-            .lock()
-            .unwrap()
+        self.process_at(bytes, Instant::now())
+    }
+
+    /// Feeds PTY output stamped with `now`, buffering synchronized frames until
+    /// `CSI ? 2026 l` or timeout.
+    fn process_at(&self, bytes: &[u8], now: Instant) -> Vec<u8> {
+        let mut input = self.input.lock().unwrap();
+        let InputState {
+            sync,
+            erase_scanner,
+            tab_scanner,
+        } = &mut *input;
+        let mut replies = Vec::new();
+        sync.push(bytes, now, |slice, kind| {
+            self.apply_slice(erase_scanner, tab_scanner, slice, kind, &mut replies);
+        });
+        replies
+    }
+
+    /// Flushes a buffered synchronized frame if its deadline has passed.
+    pub fn flush_expired(&self) -> Vec<u8> {
+        self.flush_expired_at(Instant::now())
+    }
+
+    /// Flushes a buffered synchronized frame whose deadline has passed as of `now`.
+    fn flush_expired_at(&self, now: Instant) -> Vec<u8> {
+        let mut input = self.input.lock().unwrap();
+        match input.sync.flush_expired(now) {
+            Some(buf) => self.apply_flushed(&mut input, &buf),
+            None => Vec::new(),
+        }
+    }
+
+    /// Flushes any buffered synchronized frame unconditionally.
+    pub fn flush(&self) -> Vec<u8> {
+        let mut input = self.input.lock().unwrap();
+        match input.sync.flush() {
+            Some(buf) => self.apply_flushed(&mut input, &buf),
+            None => Vec::new(),
+        }
+    }
+
+    fn apply_flushed(&self, input: &mut InputState, buf: &[u8]) -> Vec<u8> {
+        if buf.is_empty() {
+            self.parser.lock().unwrap().callbacks_mut().sync_active = false;
+            return Vec::new();
+        }
+        let mut replies = Vec::new();
+        self.apply_slice(
+            &mut input.erase_scanner,
+            &mut input.tab_scanner,
+            buf,
+            ChunkKind::ForcedFlush,
+            &mut replies,
+        );
+        replies
+    }
+
+    /// Applies one byte slice through the scanners and emulator under a single
+    /// `parser` lock hold, bumping `output_seq` once after releasing `parser`.
+    fn apply_slice(
+        &self,
+        erase_scanner: &mut EraseScanner,
+        tab_scanner: &mut TabScanner,
+        bytes: &[u8],
+        kind: ChunkKind,
+        replies: &mut Vec<u8>,
+    ) {
+        let mut fixups: Vec<(usize, Fixup)> = erase_scanner
             .ends(bytes)
             .into_iter()
             .map(|end| (end, Fixup::ClearHistory))
             .collect();
         fixups.extend(
-            self.tab_scanner
-                .lock()
-                .unwrap()
+            tab_scanner
                 .moves(bytes)
                 .into_iter()
                 .map(|(end, tab)| (end, Fixup::Tab(tab))),
@@ -199,10 +300,12 @@ impl Terminal {
             start = end;
         }
         parser.process(&bytes[start..]);
-        let replies = std::mem::take(&mut parser.callbacks_mut().replies);
+        if matches!(kind, ChunkKind::ForcedFlush) {
+            parser.callbacks_mut().sync_active = false;
+        }
+        replies.append(&mut parser.callbacks_mut().replies);
         drop(parser);
         self.output_seq.fetch_add(1, Ordering::Release);
-        replies
     }
 
     pub fn output_seq(&self) -> u64 {
@@ -265,13 +368,21 @@ impl Terminal {
         self.parser.lock().unwrap().screen().bracketed_paste()
     }
 
-    fn resize(&self, rows: u16, cols: u16) {
+    fn resize(&self, rows: u16, cols: u16) -> Vec<u8> {
+        let mut input = self.input.lock().unwrap();
+        let replies = input
+            .sync
+            .flush()
+            .map(|buf| self.apply_flushed(&mut input, &buf))
+            .unwrap_or_default();
         // Rows pushed off the top by a shrink go to the history.
         self.parser
             .lock()
             .unwrap()
             .set_size(non_zero(rows), non_zero(cols));
+        drop(input);
         self.output_seq.fetch_add(1, Ordering::Release);
+        replies
     }
 }
 
@@ -418,7 +529,8 @@ impl PaneRuntime {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        self.terminal.resize(rows, cols);
+        let replies = self.terminal.resize(rows, cols);
+        write_replies(&self.writer, &replies);
         Ok(())
     }
 
@@ -495,17 +607,27 @@ pub fn live_cwd(_pid: u32) -> Option<PathBuf> {
     None
 }
 
+/// Writes terminal query replies back to the child PTY if non-empty.
+pub fn write_replies(writer: &PtyWriter, replies: &[u8]) {
+    if replies.is_empty() {
+        return;
+    }
+    let mut writer = writer.lock().unwrap();
+    let _ = writer.write_all(replies).and_then(|_| writer.flush());
+}
+
 fn pump_output(mut reader: Box<dyn Read + Send>, terminal: &Terminal, writer: &PtyWriter) {
     let mut buf = [0u8; 16 * 1024];
     loop {
         match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => {
+                let replies = terminal.flush();
+                write_replies(writer, &replies);
+                break;
+            }
             Ok(n) => {
                 let replies = terminal.process(&buf[..n]);
-                if !replies.is_empty() {
-                    let mut writer = writer.lock().unwrap();
-                    let _ = writer.write_all(&replies).and_then(|_| writer.flush());
-                }
+                write_replies(writer, &replies);
             }
         }
     }
@@ -513,6 +635,10 @@ fn pump_output(mut reader: Box<dyn Read + Send>, terminal: &Terminal, writer: &P
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use super::super::sync::SYNC_TIMEOUT;
     use super::SCROLLBACK_LINES;
     use super::SpawnMode;
     use super::Terminal;
@@ -833,6 +959,74 @@ mod tests {
         assert_eq!(
             SpawnMode::CommandThenShell("claude --continue").shell_line("/opt/my shell/fish"),
             Some("claude --continue; exec '/opt/my shell/fish'".to_owned())
+        );
+    }
+
+    #[test]
+    fn synchronized_output_holds_screen_and_seq_until_end() {
+        let terminal = Terminal::new(4, 20);
+        let t0 = Instant::now();
+        terminal.process_at(b"before\x1b[?2026h", t0);
+        let seq = terminal.output_seq();
+
+        terminal.process_at(b"\x1b[2J\x1b[Hhalf", t0);
+        assert_eq!(terminal.text(), "before");
+        assert_eq!(terminal.output_seq(), seq);
+
+        terminal.process_at(b" frame\x1b[?2026l", t0);
+        assert_eq!(terminal.text(), "half frame");
+        assert_eq!(terminal.output_seq(), seq + 1);
+
+        // A complete synchronized frame increments output_seq once, not twice.
+        terminal.process_at(b"\x1b[?2026h\x1b[2J\x1b[Hnext\x1b[?2026l", t0);
+        assert_eq!(terminal.text(), "next");
+        assert_eq!(terminal.output_seq(), seq + 2);
+    }
+
+    #[test]
+    fn expired_synchronized_output_flushes_via_flush_expired_at() {
+        let terminal = Terminal::new(4, 20);
+        let t0 = Instant::now();
+        terminal.process_at(b"before\x1b[?2026h\x1b[2J\x1b[Hstuck\x1b[?2026$p", t0);
+        let seq = terminal.output_seq();
+
+        assert!(
+            terminal
+                .flush_expired_at(t0 + SYNC_TIMEOUT - Duration::from_millis(1))
+                .is_empty()
+        );
+        assert_eq!(terminal.text(), "before");
+        assert_eq!(terminal.output_seq(), seq);
+
+        let replies = terminal.flush_expired_at(t0 + SYNC_TIMEOUT);
+        assert_eq!(replies, b"\x1b[?2026;1$y");
+        assert_eq!(terminal.text(), "stuck");
+        assert_eq!(terminal.output_seq(), seq + 1);
+        assert_eq!(
+            terminal.process_at(b"\x1b[?2026$p", t0 + SYNC_TIMEOUT),
+            b"\x1b[?2026;2$y"
+        );
+    }
+
+    #[test]
+    fn decrqm_reports_supported_modes_and_rejects_unknown() {
+        let terminal = Terminal::new(4, 20);
+        assert_eq!(
+            terminal
+                .process(b"\x1b[?2026$p\x1b[?2004$p\x1b[?1049$p\x1b[?25$p\x1b[?1$p\x1b[?2027$p"),
+            b"\x1b[?2026;2$y\x1b[?2004;2$y\x1b[?1049;2$y\x1b[?25;1$y\x1b[?1;2$y\x1b[?2027;0$y"
+        );
+
+        assert_eq!(
+            terminal.process(
+                b"\x1b[?2004h\x1b[?1049h\x1b[?25l\x1b[?1h\x1b[?2004$p\x1b[?1049$p\x1b[?25$p\x1b[?1$p"
+            ),
+            b"\x1b[?2004;1$y\x1b[?1049;1$y\x1b[?25;2$y\x1b[?1;1$y"
+        );
+
+        assert_eq!(
+            terminal.process(b"\x1b[?2026h\x1b[?2026$p\x1b[?2026l\x1b[?2026$p"),
+            b"\x1b[?2026;1$y\x1b[?2026;2$y"
         );
     }
 }
