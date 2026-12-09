@@ -25,6 +25,7 @@ use vt100_server as vt;
 use super::history;
 use super::history::EraseScanner;
 use super::history::History;
+use super::sync::ChunkKind;
 use super::sync::SyncBuffer;
 use super::tabs::TabMove;
 use super::tabs::TabScanner;
@@ -61,12 +62,6 @@ pub struct Terminal {
 enum Fixup {
     ClearHistory,
     Tab(TabMove),
-}
-
-#[derive(Clone, Copy)]
-enum SliceKind {
-    Stream,
-    FlushedSync,
 }
 
 /// Captures what vt100 doesn't track itself: the window title, replies to
@@ -221,20 +216,9 @@ impl Terminal {
             tab_scanner,
         } = &mut *input;
         let mut replies = Vec::new();
-        let mut sync_active = sync.is_buffering();
-        sync.push(bytes, now, |slice| {
-            sync_active = self.apply_slice(
-                erase_scanner,
-                tab_scanner,
-                slice,
-                SliceKind::Stream,
-                &mut replies,
-            );
+        sync.push(bytes, now, |slice, kind| {
+            self.apply_slice(erase_scanner, tab_scanner, slice, kind, &mut replies);
         });
-        // A timeout or size-cap flush inside `push` leaves `sync` live without an ESU.
-        if sync_active && !sync.is_buffering() {
-            self.parser.lock().unwrap().callbacks_mut().sync_active = false;
-        }
         replies
     }
 
@@ -271,7 +255,7 @@ impl Terminal {
             &mut input.erase_scanner,
             &mut input.tab_scanner,
             buf,
-            SliceKind::FlushedSync,
+            ChunkKind::ForcedFlush,
             &mut replies,
         );
         replies
@@ -284,9 +268,9 @@ impl Terminal {
         erase_scanner: &mut EraseScanner,
         tab_scanner: &mut TabScanner,
         bytes: &[u8],
-        kind: SliceKind,
+        kind: ChunkKind,
         replies: &mut Vec<u8>,
-    ) -> bool {
+    ) {
         let mut fixups: Vec<(usize, Fixup)> = erase_scanner
             .ends(bytes)
             .into_iter()
@@ -301,9 +285,6 @@ impl Terminal {
         fixups.sort_by_key(|(end, _)| *end);
 
         let mut parser = self.parser.lock().unwrap();
-        if matches!(kind, SliceKind::FlushedSync) {
-            parser.callbacks_mut().sync_active = true;
-        }
         let mut start = 0;
         for (end, fixup) in fixups {
             parser.process(&bytes[start..end]);
@@ -319,14 +300,12 @@ impl Terminal {
             start = end;
         }
         parser.process(&bytes[start..]);
-        if matches!(kind, SliceKind::FlushedSync) {
+        if matches!(kind, ChunkKind::ForcedFlush) {
             parser.callbacks_mut().sync_active = false;
         }
-        let sync_active = parser.callbacks().sync_active;
         replies.append(&mut parser.callbacks_mut().replies);
         drop(parser);
         self.output_seq.fetch_add(1, Ordering::Release);
-        sync_active
     }
 
     pub fn output_seq(&self) -> u64 {
@@ -997,6 +976,11 @@ mod tests {
         terminal.process_at(b" frame\x1b[?2026l", t0);
         assert_eq!(terminal.text(), "half frame");
         assert_eq!(terminal.output_seq(), seq + 1);
+
+        // A complete synchronized frame increments output_seq once, not twice.
+        terminal.process_at(b"\x1b[?2026h\x1b[2J\x1b[Hnext\x1b[?2026l", t0);
+        assert_eq!(terminal.text(), "next");
+        assert_eq!(terminal.output_seq(), seq + 2);
     }
 
     #[test]
