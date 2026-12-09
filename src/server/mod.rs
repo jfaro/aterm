@@ -32,7 +32,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 
-use crate::claude;
+use crate::agent::ResumableAgent;
 use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::detect::Detectors;
@@ -85,8 +85,6 @@ const FORCE_DETECT_EVERY: u64 = 120;
 const AUTOSAVE_EVERY: u64 = 625;
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
-/// Manifest id of Claude Code, used to resume its session on restore.
-const CLAUDE_AGENT: &str = "claude";
 
 pub async fn run(fresh: bool) -> Result<()> {
     let socket = paths::socket_path();
@@ -231,7 +229,7 @@ impl Server {
             rule: None,
             folder: params.folder,
             archived: false,
-            claude_session: None,
+            agent_session: None,
         };
         inner.state.insert(info.clone());
         inner.runtimes.insert(id, runtime);
@@ -446,7 +444,7 @@ impl Server {
     /// Re-detects the agent and status of panes with new output (or all panes
     /// when `force`), emitting an event for each change.
     fn detect(&self, last_seq: &mut HashMap<PaneId, u64>, force: bool) {
-        let candidates: Vec<(PaneId, Arc<Terminal>, Option<i32>)> = {
+        let candidates: Vec<(PaneId, Arc<Terminal>, Option<i32>, bool)> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .runtimes
@@ -455,10 +453,15 @@ impl Server {
                     force || last_seq.get(*id) != Some(&runtime.terminal.output_seq())
                 })
                 .map(|(id, runtime)| {
+                    let has_session = inner
+                        .state
+                        .get(*id)
+                        .is_some_and(|pane| pane.agent_session.is_some());
                     (
                         *id,
                         Arc::clone(&runtime.terminal),
                         runtime.foreground_pgid(),
+                        has_session,
                     )
                 })
                 .collect()
@@ -468,17 +471,22 @@ impl Server {
         }
 
         let groups = process::process_groups();
-        let claude_config = claude::config_dir();
-        for (id, terminal, pgid) in candidates {
+        for (id, terminal, pgid, has_session) in candidates {
             last_seq.insert(id, terminal.output_seq());
             let group = pgid.and_then(|pgid| groups.get(&pgid));
             let manifest = group.and_then(|group| {
                 self.detectors
                     .identify(group.names.iter().map(String::as_str))
             });
-            let claude_session = group
-                .filter(|_| manifest.is_some_and(|m| m.id == CLAUDE_AGENT))
-                .and_then(|group| claude::live_session(&claude_config, &group.pids));
+            let agent_session = if force || !has_session {
+                group.zip(manifest).and_then(|(group, manifest)| {
+                    let session = ResumableAgent::from_manifest_id(&manifest.id)?
+                        .live_session(&group.pids)?;
+                    Some((manifest.id.clone(), session))
+                })
+            } else {
+                None
+            };
             let detection = match manifest {
                 Some(manifest) => {
                     let (title, lines) = terminal.detection_snapshot();
@@ -497,15 +505,15 @@ impl Server {
 
             let (status_changed, renamed) = {
                 let mut inner = self.inner.lock().unwrap();
-                if let Some(session) = claude_session {
-                    inner.state.set_claude_session(id, session);
-                }
                 let status_changed = inner.state.apply_detection(
                     id,
                     agent.clone(),
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
+                if let Some((owner, session)) = agent_session {
+                    inner.state.set_agent_session(id, owner, session);
+                }
                 let renamed = inner
                     .state
                     .refresh_auto_name(id, &title)
@@ -582,11 +590,12 @@ impl Server {
             } else {
                 std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
             };
-            let command = if pane.agent.as_deref() == Some(CLAUDE_AGENT) {
-                Some(claude::restore_command(
-                    &claude::config_dir(),
-                    pane.claude_session.as_ref(),
-                ))
+            let resumable = pane
+                .agent
+                .as_deref()
+                .and_then(ResumableAgent::from_manifest_id);
+            let command = if let Some(agent) = resumable {
+                Some(agent.restore_command(pane.agent_session.as_ref()))
             } else if pane.command == "shell" {
                 None
             } else {
@@ -624,9 +633,12 @@ impl Server {
                 rule: None,
                 folder,
                 archived: pane.archived,
-                claude_session: pane.claude_session,
+                agent_session: None,
             };
             inner.state.insert(info);
+            if let (Some(agent), Some(session)) = (pane.agent, pane.agent_session) {
+                inner.state.set_agent_session(id, agent, session);
+            }
             inner.runtimes.insert(id, runtime);
         }
     }

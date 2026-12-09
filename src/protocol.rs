@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::claude::SessionId;
+use crate::agent::SessionId;
 use crate::detect::AgentState;
 
 pub type PaneId = u32;
@@ -95,20 +95,19 @@ pub struct PaneInfo {
     #[serde(default)]
     pub archived: bool,
 
-    /// Claude Code conversation last seen running in the pane, resumed on
-    /// restore so panes sharing a directory each get their own back.
+    /// Agent conversation last seen running in the pane, resumed on restore
+    /// so panes sharing a directory each get their own back.
     #[serde(
         default,
-        deserialize_with = "claude_session_or_none",
+        alias = "claude_session",
+        deserialize_with = "lenient_session",
         skip_serializing_if = "Option::is_none"
     )]
-    pub claude_session: Option<SessionId>,
+    pub agent_session: Option<SessionId>,
 }
 
-/// Reads a saved id best-effort: a value that isn't a UUID (e.g. a hand-edited
-/// session file) costs only that pane its resume, falling back to
-/// `claude --continue`, instead of failing the whole session load.
-fn claude_session_or_none<'de, D: serde::Deserializer<'de>>(
+/// Drops a non-UUID saved id so one corrupt entry does not fail the whole load.
+fn lenient_session<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<SessionId>, D::Error> {
     let Some(raw) = Option::<Value>::deserialize(deserializer)? else {
@@ -116,7 +115,7 @@ fn claude_session_or_none<'de, D: serde::Deserializer<'de>>(
     };
     let id = serde_json::from_value(raw.clone());
     if id.is_err() {
-        eprintln!("aterm: ignoring invalid saved claude_session {raw}");
+        eprintln!("aterm: ignoring invalid saved agent_session {raw}");
     }
     Ok(id.ok())
 }

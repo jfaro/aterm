@@ -5,47 +5,12 @@
 //! and forks, and stores each conversation at
 //! `<config>/projects/<encoded cwd>/<session id>.jsonl`.
 
-use std::fmt;
 use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use serde::Serialize;
 
-/// A Claude Code conversation id. Always a UUID, so it is safe to put on a
-/// shell command line and in a file name.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct SessionId(String);
-
-impl TryFrom<String> for SessionId {
-    type Error = String;
-
-    fn try_from(id: String) -> Result<Self, String> {
-        let is_uuid = id.len() == 36
-            && id.char_indices().all(|(i, c)| match i {
-                8 | 13 | 18 | 23 => c == '-',
-                _ => c.is_ascii_hexdigit(),
-            });
-        if is_uuid {
-            Ok(Self(id))
-        } else {
-            Err(format!("not a Claude session id: {id:?}"))
-        }
-    }
-}
-
-impl From<SessionId> for String {
-    fn from(id: SessionId) -> Self {
-        id.0
-    }
-}
-
-impl fmt::Display for SessionId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+use crate::agent::SessionId;
 
 /// Claude Code's config directory: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
 pub fn config_dir() -> PathBuf {
@@ -115,20 +80,6 @@ mod tests {
         std::fs::create_dir_all(dir.join("sessions")).unwrap();
         std::fs::create_dir_all(dir.join("projects/-work-repo")).unwrap();
         dir
-    }
-
-    #[test]
-    fn session_id_must_be_a_uuid() {
-        assert_eq!(id(A).to_string(), A);
-        for bad in [
-            "",
-            "latest",
-            &A[1..],
-            &format!("{A}; rm -rf ~"),
-            &A.replace('-', "x"),
-        ] {
-            assert!(SessionId::try_from(bad.to_owned()).is_err(), "{bad:?}");
-        }
     }
 
     #[test]
