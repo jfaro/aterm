@@ -3,6 +3,7 @@
 mod history;
 mod pane;
 mod state;
+mod tabs;
 
 use std::collections::HashMap;
 use std::io::Write;

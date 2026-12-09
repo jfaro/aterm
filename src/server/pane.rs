@@ -24,6 +24,8 @@ use vt100_server as vt;
 use super::history;
 use super::history::EraseScanner;
 use super::history::History;
+use super::tabs::TabMove;
+use super::tabs::TabScanner;
 use crate::protocol::PaneId;
 
 const SCROLLBACK_LINES: usize = 10_000;
@@ -42,6 +44,17 @@ pub struct Terminal {
 
     /// Spots `CSI 3 J`, which must clear `history`; only the PTY reader feeds it.
     erase_scanner: Mutex<EraseScanner>,
+
+    /// Spots `CSI n I` and `CSI n Z`, which vt100 ignores; only the PTY reader
+    /// feeds it.
+    tab_scanner: Mutex<TabScanner>,
+}
+
+/// Something to do to the emulator just past a sequence vt100 doesn't fully
+/// handle.
+enum Fixup {
+    ClearHistory,
+    Tab(TabMove),
 }
 
 /// Captures what vt100 doesn't track itself: the window title, replies to
@@ -146,17 +159,43 @@ impl Terminal {
             )),
             output_seq: AtomicU64::new(0),
             erase_scanner: Mutex::default(),
+            tab_scanner: Mutex::default(),
         }
     }
 
     /// Feeds PTY output in and returns any replies owed to the program.
     fn process(&self, bytes: &[u8]) -> Vec<u8> {
-        let erase_ends = self.erase_scanner.lock().unwrap().ends(bytes);
+        let mut fixups: Vec<(usize, Fixup)> = self
+            .erase_scanner
+            .lock()
+            .unwrap()
+            .ends(bytes)
+            .into_iter()
+            .map(|end| (end, Fixup::ClearHistory))
+            .collect();
+        fixups.extend(
+            self.tab_scanner
+                .lock()
+                .unwrap()
+                .moves(bytes)
+                .into_iter()
+                .map(|(end, tab)| (end, Fixup::Tab(tab))),
+        );
+        fixups.sort_by_key(|(end, _)| *end);
+
         let mut parser = self.parser.lock().unwrap();
         let mut start = 0;
-        for end in erase_ends {
+        for (end, fixup) in fixups {
             parser.process(&bytes[start..end]);
-            parser.callbacks_mut().history.clear();
+            match fixup {
+                Fixup::ClearHistory => parser.callbacks_mut().history.clear(),
+                Fixup::Tab(tab) => {
+                    let (_, col) = parser.screen().cursor_position();
+                    let (_, cols) = parser.screen().size();
+                    let target = tab.target(col, cols.get());
+                    parser.process(format!("\x1b[{}G", target + 1).as_bytes());
+                }
+            }
             start = end;
         }
         parser.process(&bytes[start..]);
@@ -704,6 +743,20 @@ mod tests {
             cwd,
             Some(std::env::current_dir().unwrap().canonicalize().unwrap())
         );
+    }
+
+    #[test]
+    fn moves_the_cursor_by_tab_stops() {
+        let terminal = Terminal::new(2, 40);
+        terminal.process(b"abcdefghijkl\x1b[");
+        terminal.process(b"Z|\r\n\x1b[2I|");
+        let replies = terminal.process(b"\x1b[6n");
+        assert_eq!(terminal.text().lines().next(), Some("abcdefgh|jkl"));
+        assert_eq!(replies, b"\x1b[2;18R");
+
+        let wide = Terminal::new(2, 105);
+        wide.process(&[b'x'; 105]);
+        assert_eq!(wide.process(b"\x1b[Z\x1b[6n"), b"\x1b[1;97R");
     }
 
     #[test]
