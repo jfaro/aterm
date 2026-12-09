@@ -1,3 +1,5 @@
+mod agent;
+mod agy;
 mod claude;
 mod cli;
 mod client;

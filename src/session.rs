@@ -146,7 +146,7 @@ mod tests {
             rule: None,
             folder: None,
             archived,
-            claude_session: Some(
+            agent_session: Some(
                 "11111111-2222-4333-8444-555555555555"
                     .to_owned()
                     .try_into()
@@ -171,17 +171,38 @@ mod tests {
         .unwrap();
         let old_pane = old["panes"][0].as_object_mut().unwrap();
         old_pane.remove("archived");
-        old_pane.remove("claude_session");
+        old_pane.remove("agent_session");
         std::fs::write(&path, old.to_string()).unwrap();
         let loaded = load(&path).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!loaded.panes[0].archived);
-        assert_eq!(loaded.panes[0].claude_session, None);
+        assert_eq!(loaded.panes[0].agent_session, None);
     }
 
     #[test]
-    fn invalid_claude_session_drops_only_that_id() {
+    fn legacy_claude_session_key_loads_as_agent_session() {
+        let dir =
+            std::env::temp_dir().join(format!("aterm-legacy-key-test-{}", std::process::id()));
+        let path = dir.join("session.json");
+        let mut file = serde_json::to_value(SavedSession {
+            folders: vec![],
+            panes: vec![pane(false)],
+        })
+        .unwrap();
+        let old_pane = file["panes"][0].as_object_mut().unwrap();
+        let id = old_pane.remove("agent_session").unwrap();
+        old_pane.insert("claude_session".into(), id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, file.to_string()).unwrap();
+        let loaded = load(&path);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(loaded.unwrap().panes, vec![pane(false)]);
+    }
+
+    #[test]
+    fn invalid_agent_session_drops_only_that_id() {
         let dir = std::env::temp_dir().join(format!("aterm-bad-id-test-{}", std::process::id()));
         let path = dir.join("session.json");
         let folder = FolderInfo {
@@ -199,7 +220,7 @@ mod tests {
             panes: vec![pane(true), good.clone()],
         })
         .unwrap();
-        file["panes"][0]["claude_session"] = "../../etc/passwd".into();
+        file["panes"][0]["agent_session"] = "../../etc/passwd".into();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, file.to_string()).unwrap();
         let loaded = load(&path);
@@ -211,7 +232,7 @@ mod tests {
             loaded.panes,
             vec![
                 PaneInfo {
-                    claude_session: None,
+                    agent_session: None,
                     ..pane(true)
                 },
                 good

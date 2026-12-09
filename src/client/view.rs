@@ -484,7 +484,7 @@ mod tests {
             rule: None,
             folder: None,
             archived: false,
-            claude_session: None,
+            agent_session: None,
         }
     }
 

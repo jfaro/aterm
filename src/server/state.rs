@@ -6,7 +6,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
-use crate::claude::SessionId;
+use crate::agent::SessionId;
 use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::protocol::FolderId;
@@ -243,11 +243,11 @@ impl AppState {
         Some(pane)
     }
 
-    /// Keeps the last conversation seen, so a pane whose Claude has exited or
-    /// whose registry entry is briefly unreadable still restores it.
-    pub fn set_claude_session(&mut self, id: PaneId, session: SessionId) {
+    /// Keeps the last conversation seen, so a pane whose agent has exited or
+    /// whose session record is briefly unreadable still restores it.
+    pub fn set_agent_session(&mut self, id: PaneId, session: SessionId) {
         if let Some(pane) = self.panes.get_mut(&id) {
-            pane.claude_session = Some(session);
+            pane.agent_session = Some(session);
         }
     }
 
@@ -273,6 +273,10 @@ impl AppState {
             && matches!(pane.status, AgentState::Idle | AgentState::Blocked)
         {
             pane.archived = false;
+        }
+        // A session id only resumes in the agent that wrote it.
+        if pane.agent.is_some() && agent.is_some() && pane.agent != agent {
+            pane.agent_session = None;
         }
         pane.agent = agent;
         pane.status = detection.state;
@@ -340,8 +344,29 @@ mod tests {
             rule: None,
             folder: None,
             archived: false,
-            claude_session: None,
+            agent_session: None,
         }
+    }
+
+    fn detection(state: AgentState) -> Detection {
+        Detection { state, rule: None }
+    }
+
+    #[test]
+    fn agent_session_survives_agent_exit_but_not_a_switch_to_another_agent() {
+        let mut state = AppState::default();
+        state.insert(pane(1));
+        let session =
+            SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
+        state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
+        state.set_agent_session(1, session.clone());
+
+        state.apply_detection(1, None, detection(AgentState::Unknown), 1);
+        assert_eq!(state.get(1).unwrap().agent_session, Some(session));
+
+        state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 2);
+        state.apply_detection(1, Some("agy".into()), detection(AgentState::Idle), 3);
+        assert_eq!(state.get(1).unwrap().agent_session, None);
     }
 
     fn ids(state: &AppState) -> Vec<PaneId> {
