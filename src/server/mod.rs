@@ -446,7 +446,16 @@ impl Server {
 
     /// Re-detects the agent and status of panes with new output (or all panes
     /// when `force`), emitting an event for each change.
-    fn detect(&self, last_seq: &mut HashMap<PaneId, u64>, force: bool) {
+    ///
+    /// `live_in` maps each pane to the process group its `agent_session` was
+    /// last seen live in, so a relaunched agent is never named after the
+    /// previous process's conversation.
+    fn detect(
+        &self,
+        last_seq: &mut HashMap<PaneId, u64>,
+        live_in: &mut HashMap<PaneId, i32>,
+        force: bool,
+    ) {
         let candidates: Vec<_> = {
             let inner = self.inner.lock().unwrap();
             inner
@@ -486,15 +495,27 @@ impl Server {
                     .identify(group.names.iter().map(String::as_str))
             });
             let resumable = manifest.and_then(|m| ResumableAgent::from_manifest_id(&m.id));
-            let agent_session = if force || known_session.is_none() {
+            let confirmed =
+                known_session.is_some() && pgid.is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
+            let lookup = force || !confirmed;
+            let agent_session = if lookup {
                 group
                     .zip(resumable)
                     .and_then(|(group, resumable)| resumable.live_session(&group.pids))
             } else {
                 None
             };
+            let live = if lookup {
+                agent_session.as_ref()
+            } else {
+                known_session.as_ref()
+            };
+            match (live, pgid) {
+                (Some(_), Some(pgid)) => live_in.insert(id, pgid),
+                _ => live_in.remove(&id),
+            };
             let conversation_title = resumable
-                .zip(agent_session.as_ref().or(known_session.as_ref()))
+                .zip(live)
                 .and_then(|(resumable, session)| resumable.conversation_title(session));
             let detection = match manifest {
                 Some(manifest) => {
@@ -665,6 +686,7 @@ fn restore_spawn_mode<'a>(pane_command: &'a str, restore_line: Option<&'a str>) 
 fn monitor(server: &Server) {
     let mut emitted_seq: HashMap<PaneId, u64> = HashMap::new();
     let mut detected_seq: HashMap<PaneId, u64> = HashMap::new();
+    let mut session_live_in: HashMap<PaneId, i32> = HashMap::new();
     let mut tick: u64 = 0;
 
     while !server.stopping.load(Ordering::Acquire) {
@@ -687,10 +709,15 @@ fn monitor(server: &Server) {
         }
         emitted_seq.retain(|id, _| terminals.iter().any(|(live, _)| live == id));
         detected_seq.retain(|id, _| terminals.iter().any(|(live, _)| live == id));
+        session_live_in.retain(|id, _| terminals.iter().any(|(live, _)| live == id));
 
         if tick.is_multiple_of(DETECT_EVERY) {
             server.reap_exited();
-            server.detect(&mut detected_seq, tick.is_multiple_of(FORCE_DETECT_EVERY));
+            server.detect(
+                &mut detected_seq,
+                &mut session_live_in,
+                tick.is_multiple_of(FORCE_DETECT_EVERY),
+            );
         }
         if tick.is_multiple_of(AUTOSAVE_EVERY) {
             server.save_session();
