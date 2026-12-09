@@ -44,6 +44,12 @@ fn is_shift(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::SHIFT)
 }
 
+/// The digit `key` types, which picks a pane by its sidebar number.
+pub fn pane_digit(key: &KeyEvent) -> Option<usize> {
+    let digit = key.code.as_char()?.to_digit(10)?;
+    Some(digit as usize)
+}
+
 pub const PREFIX_BINDINGS: &[PrefixBinding] = &[
     PrefixBinding {
         matches: input::is_prefix,
@@ -131,10 +137,10 @@ pub const PREFIX_BINDINGS: &[PrefixBinding] = &[
         action: PrefixAction::FocusPrev,
     },
     PrefixBinding {
-        matches: |key| matches!(key.code, KeyCode::Char('0'..='9')),
+        matches: |key| pane_digit(key).is_some(),
         hint: None,
         help_keys: "1–9",
-        help_desc: "focus pane by number (a quick second digit picks 10+)",
+        help_desc: "focus pane by number (ctrl-b 1 ctrl-b 2 within 600 ms: pane 12)",
         action: PrefixAction::FocusIndex,
     },
     PrefixBinding {

@@ -365,47 +365,32 @@ impl View {
         above(&visible, id).or_else(|| above(&all, id))
     }
 
-    /// Focuses the `index`th pane in sidebar order, skipping folder rows.
-    pub fn focus_index(&mut self, index: usize) {
-        let pane = self
-            .rows()
-            .into_iter()
-            .filter(|row| matches!(row, Row::Pane(_)))
-            .nth(index);
-        if let Some(row) = pane {
-            self.select(row);
-        }
-    }
-
     /// Focuses the pane numbered by the pending number with `digit` appended,
     /// or by `digit` alone once the window has closed or no such pane exists.
     /// Focus moves on every digit, so no key press waits on the window.
     pub fn focus_pane_digit(&mut self, digit: usize, now: Instant) {
-        let count = self.visible_pane_count();
+        let panes: Vec<Row> = self
+            .rows()
+            .into_iter()
+            .filter(|row| matches!(row, Row::Pane(_)))
+            .collect();
         let extended = self
             .pending_pane_number
             .take()
             .filter(|pending| now < pending.until)
             .map(|pending| pending.number * 10 + digit)
-            .filter(|&number| number <= count);
+            .filter(|&number| number <= panes.len());
         let number = extended.unwrap_or(digit);
-        if number == 0 {
+        let Some(&row) = number.checked_sub(1).and_then(|index| panes.get(index)) else {
             return;
-        }
-        self.focus_index(number - 1);
-        if number * 10 <= count {
+        };
+        self.select(row);
+        if number * 10 <= panes.len() {
             self.pending_pane_number = Some(PendingPaneNumber {
                 number,
                 until: now + PANE_NUMBER_WINDOW,
             });
         }
-    }
-
-    fn visible_pane_count(&self) -> usize {
-        self.rows()
-            .into_iter()
-            .filter(|row| matches!(row, Row::Pane(_)))
-            .count()
     }
 
     /// Selects `row`: a folder highlights it, a pane focuses it.
@@ -677,7 +662,7 @@ mod tests {
         assert_eq!(view.focused, Some(2));
 
         // Pane numbers skip folder rows.
-        view.focus_index(2);
+        view.focus_pane_digit(3, Instant::now());
         assert_eq!(view.selected_row(), Some(Row::Pane(3)));
 
         // A deleted folder drops its selection.

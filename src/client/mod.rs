@@ -249,7 +249,7 @@ impl App {
         // then a digit both keep a pane number open.
         let extends_pane_number = match mode {
             Mode::Normal => input::is_prefix(&key),
-            Mode::Prefix => matches!(key.code, KeyCode::Char('0'..='9')),
+            Mode::Prefix => keybindings::pane_digit(&key).is_some(),
             _ => false,
         };
         if !extends_pane_number {
@@ -305,6 +305,7 @@ impl App {
     }
 
     async fn on_mouse(&mut self, mouse: MouseEvent) {
+        self.view.pending_pane_number = None;
         if !matches!(self.view.mode, Mode::Normal) {
             return;
         }
@@ -485,11 +486,11 @@ impl App {
             PrefixAction::FocusNext => self.change_focus(|view| view.cycle_focus(1)),
             PrefixAction::FocusPrev => self.change_focus(|view| view.cycle_focus(-1)),
             PrefixAction::FocusIndex => {
-                let Some(digit) = key.code.as_char().and_then(|c| c.to_digit(10)) else {
+                let Some(digit) = keybindings::pane_digit(key) else {
                     return;
                 };
                 let now = Instant::now();
-                self.change_focus(|view| view.focus_pane_digit(digit as usize, now));
+                self.change_focus(|view| view.focus_pane_digit(digit, now));
             }
             // Deleting a folder moves its panes to the top level; it never closes them.
             PrefixAction::CloseOrDelete => match (self.view.selected_folder, self.view.focused) {
