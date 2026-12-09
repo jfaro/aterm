@@ -15,9 +15,11 @@ pub enum TabMove {
 }
 
 impl TabMove {
-    /// The column this move reaches from `col` on a screen `cols` wide.
+    /// The column this move reaches from `col` on a screen `cols` wide. vt100
+    /// reports `col == cols` while a wrap is pending, which counts as the last
+    /// column.
     pub fn target(self, col: u16, cols: u16) -> u16 {
-        let col = u32::from(col);
+        let col = u32::from(col.min(cols.saturating_sub(1)));
         let target = match self {
             Self::Forward(n) => (col / TAB_WIDTH + u32::from(n)) * TAB_WIDTH,
             Self::Backward(n) => col.div_ceil(TAB_WIDTH).saturating_sub(u32::from(n)) * TAB_WIDTH,
@@ -80,6 +82,7 @@ mod tests {
         assert_eq!(TabMove::Forward(1).target(8, 80), 16);
         assert_eq!(TabMove::Forward(2).target(3, 80), 16);
         assert_eq!(TabMove::Forward(20).target(70, 80), 79);
+        assert_eq!(TabMove::Backward(1).target(105, 105), 96);
     }
 
     #[test]
