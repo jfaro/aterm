@@ -6,7 +6,7 @@ id = "agy"
 id = "permission_prompt"
 state = "blocked"
 priority = 300
-region = "bottom(20)"
+region = "bottom(15)"
 any = [
   { contains = ["do you trust the contents of this project?"] },
   { contains = ["requesting permission for:"] },
@@ -23,6 +23,6 @@ any = [
 id = "cancel_hint"
 state = "working"
 priority = 100
-region = "bottom(4)"
-contains = ["esc to cancel"]
+region = "bottom(2)"
+regex = ['(?m)^[ \t]*esc to cancel\b']
 not = [{ contains = ["? for shortcuts"] }]

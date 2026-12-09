@@ -415,17 +415,21 @@ mod tests {
             AgentState::Blocked
         );
         assert_eq!(
-            state_of("⡿  Generating...\n> \n  esc to cancel"),
+            state_of("⡿  Generating...\n> \nesc to cancel    Gemini 4 Neon · low"),
             AgentState::Working
         );
         assert_eq!(
             state_of(
-                "Requesting permission for:\n  cargo test\nRun this command?\n❯ 1. Yes\n  2. No\n  esc to cancel"
+                "Requesting permission for:\n  cargo test\nRun this command?\n❯ 1. Yes\n  2. No\nesc to cancel    Gemini 4 Neon · low"
             ),
             AgentState::Blocked
         );
         assert_eq!(
-            state_of("esc to cancel\nDone.\n\n\n\n> \n  ? for shortcuts"),
+            state_of("Dialog (Enter/Esc to cancel)\n> \n? for shortcuts"),
+            AgentState::Idle
+        );
+        assert_eq!(
+            state_of("esc to cancel\nDone.\n> \n? for shortcuts"),
             AgentState::Idle
         );
     }

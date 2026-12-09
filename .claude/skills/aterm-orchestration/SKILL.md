@@ -17,7 +17,7 @@ unset, this skill doesn't apply — you're not inside aterm.
 
 ```sh
 aterm pane create -- claude            # prints the new pane's id, e.g. "4"
-aterm pane create -- agy               # Antigravity CLI
+aterm pane create -- agy
 aterm pane create --folder 1 -- claude # start it inside folder 1 instead of top level
 aterm pane create --cwd /path/to/repo -- claude
 ```
