@@ -44,8 +44,11 @@ fn is_shift(key: &KeyEvent) -> bool {
     key.modifiers.contains(KeyModifiers::SHIFT)
 }
 
-/// The digit `key` types, which picks a pane by its sidebar number.
+/// The unmodified digit `key` types, which picks a pane by its sidebar number.
 pub fn pane_digit(key: &KeyEvent) -> Option<usize> {
+    if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+        return None;
+    }
     let digit = key.code.as_char()?.to_digit(10)?;
     Some(digit as usize)
 }
@@ -140,7 +143,7 @@ pub const PREFIX_BINDINGS: &[PrefixBinding] = &[
         matches: |key| pane_digit(key).is_some(),
         hint: None,
         help_keys: "1–9",
-        help_desc: "focus pane by number (ctrl-b 1 ctrl-b 2 within 600 ms: pane 12)",
+        help_desc: "focus pane (ctrl-b 1 ctrl-b 0–9 within 600 ms for 10+)",
         action: PrefixAction::FocusIndex,
     },
     PrefixBinding {
@@ -254,3 +257,21 @@ pub const RESIZE_BINDINGS: &[ResizeBinding] = &[
         action: ResizeAction::Reset,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_digit_rejects_control_and_alt_modifiers() {
+        let plain = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE);
+        let zero = KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE);
+        let alt = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::ALT);
+        let ctrl = KeyEvent::new(KeyCode::Char('2'), KeyModifiers::CONTROL);
+
+        assert_eq!(pane_digit(&plain), Some(2));
+        assert_eq!(pane_digit(&zero), Some(0));
+        assert_eq!(pane_digit(&alt), None);
+        assert_eq!(pane_digit(&ctrl), None);
+    }
+}

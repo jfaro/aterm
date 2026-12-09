@@ -228,10 +228,13 @@ impl App {
     async fn on_terminal_event(&mut self, event: event::Event) {
         match event {
             event::Event::Key(key) if key.kind != KeyEventKind::Release => self.on_key(key).await,
-            event::Event::Paste(text) => match &mut self.view.mode {
-                Mode::Prompt { input, .. } => input.push_str(&text),
-                _ => self.send_to_focused(PaneInput::Paste(text)).await,
-            },
+            event::Event::Paste(text) => {
+                self.view.clear_pending_pane_number();
+                match &mut self.view.mode {
+                    Mode::Prompt { input, .. } => input.push_str(&text),
+                    _ => self.send_to_focused(PaneInput::Paste(text)).await,
+                }
+            }
             event::Event::Mouse(mouse) => self.on_mouse(mouse).await,
             event::Event::Resize(width, height) => {
                 self.screen_area = Rect::new(0, 0, width, height);
@@ -253,7 +256,7 @@ impl App {
             _ => false,
         };
         if !extends_pane_number {
-            self.view.pending_pane_number = None;
+            self.view.clear_pending_pane_number();
         }
         match mode {
             Mode::Normal => self.on_normal_key(key).await,
@@ -305,7 +308,7 @@ impl App {
     }
 
     async fn on_mouse(&mut self, mouse: MouseEvent) {
-        self.view.pending_pane_number = None;
+        self.view.clear_pending_pane_number();
         if !matches!(self.view.mode, Mode::Normal) {
             return;
         }

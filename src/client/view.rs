@@ -90,9 +90,9 @@ impl PromptKind {
 }
 
 /// A pane number that a further digit before `until` extends.
-pub struct PendingPaneNumber {
-    pub number: usize,
-    pub until: Instant,
+struct PendingPaneNumber {
+    number: usize,
+    until: Instant,
 }
 
 pub struct Toast {
@@ -198,7 +198,7 @@ pub struct View {
     pub toast: Option<Toast>,
 
     /// Pane number focused by the last digit, while another digit can still extend it.
-    pub pending_pane_number: Option<PendingPaneNumber>,
+    pending_pane_number: Option<PendingPaneNumber>,
 
     /// How the next key is interpreted.
     pub mode: Mode,
@@ -365,6 +365,10 @@ impl View {
         above(&visible, id).or_else(|| above(&all, id))
     }
 
+    pub fn clear_pending_pane_number(&mut self) {
+        self.pending_pane_number = None;
+    }
+
     /// Focuses the pane numbered by the pending number with `digit` appended,
     /// or by `digit` alone once the window has closed or no such pane exists.
     /// Focus moves on every digit, so no key press waits on the window.
@@ -374,13 +378,13 @@ impl View {
             .into_iter()
             .filter(|row| matches!(row, Row::Pane(_)))
             .collect();
-        let extended = self
+        let number = self
             .pending_pane_number
             .take()
             .filter(|pending| now < pending.until)
             .map(|pending| pending.number * 10 + digit)
-            .filter(|&number| number <= panes.len());
-        let number = extended.unwrap_or(digit);
+            .filter(|&number| number <= panes.len())
+            .unwrap_or(digit);
         let Some(&row) = number.checked_sub(1).and_then(|index| panes.get(index)) else {
             return;
         };
@@ -568,10 +572,13 @@ mod tests {
         view.focus_pane_digit(9, now);
         assert_eq!(view.focused, Some(9), "no pane 19");
 
-        let mut view = view_with_panes(9);
         view.focus_pane_digit(1, now);
+        view.clear_pending_pane_number();
         view.focus_pane_digit(2, now);
-        assert_eq!(view.focused, Some(2), "no pane 10+");
+        assert_eq!(view.focused, Some(2), "cleared before second digit");
+
+        view.focus_pane_digit(0, now);
+        assert_eq!(view.focused, Some(2), "leading 0 is a no-op");
     }
 
     #[test]
