@@ -431,6 +431,18 @@ mod tests {
             AgentState::Blocked
         );
         assert_eq!(
+            state_of(
+                "⣷ Running command...\n> next task\nPress up to edit queued messages    Gemini 4 Neon · high"
+            ),
+            AgentState::Working
+        );
+        assert_eq!(
+            state_of(
+                "● Ran 2 commands\n> \n  ● [23:12:38] python3 ... running\n? for shortcuts   1 task(s) · /tasks"
+            ),
+            AgentState::Idle
+        );
+        assert_eq!(
             state_of("Dialog (Enter/Esc to cancel)\n> \n? for shortcuts"),
             AgentState::Idle
         );
