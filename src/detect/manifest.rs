@@ -25,6 +25,7 @@ use super::Snapshot;
 const BUILTIN_MANIFESTS: &[&str] = &[
     include_str!("../../manifests/claude.toml"),
     include_str!("../../manifests/codex.toml"),
+    include_str!("../../manifests/agy.toml"),
 ];
 
 /// Every known agent manifest.
@@ -335,6 +336,7 @@ mod tests {
             "claude"
         );
         assert_eq!(detectors.identify(["zsh", "codex"]).unwrap().id, "codex");
+        assert_eq!(detectors.identify(["fish", "agy"]).unwrap().id, "agy");
         assert!(detectors.identify(["-zsh", "vim"]).is_none());
     }
 
@@ -399,6 +401,32 @@ mod tests {
             )
             .state,
             AgentState::Blocked
+        );
+    }
+
+    #[test]
+    fn agy_states() {
+        let detectors = Detectors::builtin();
+        let state_of = |screen: &str| detect(&detectors, "agy", "", screen).state;
+
+        assert_eq!(state_of("> \n  ? for shortcuts"), AgentState::Idle);
+        assert_eq!(
+            state_of("Do you trust the contents of this project?\n❯ 1. Yes\n  2. No"),
+            AgentState::Blocked
+        );
+        assert_eq!(
+            state_of("⡿  Generating...\n> \n  esc to cancel"),
+            AgentState::Working
+        );
+        assert_eq!(
+            state_of(
+                "Requesting permission for:\n  cargo test\nRun this command?\n❯ 1. Yes\n  2. No\n  esc to cancel"
+            ),
+            AgentState::Blocked
+        );
+        assert_eq!(
+            state_of("esc to cancel\nDone.\n\n\n\n> \n  ? for shortcuts"),
+            AgentState::Idle
         );
     }
 }

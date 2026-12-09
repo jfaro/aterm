@@ -1,0 +1,28 @@
+# Antigravity CLI (agy). Verify changes against real screens with `aterm pane read <pane>`.
+id = "agy"
+
+# Blocked outranks working: command-approval screens also render "esc to cancel".
+[[rules]]
+id = "permission_prompt"
+state = "blocked"
+priority = 300
+region = "bottom(20)"
+any = [
+  { contains = ["do you trust the contents of this project?"] },
+  { contains = ["requesting permission for:"] },
+  { contains = ["run this command?"] },
+  { contains = ["allow calling this tool?"] },
+  { contains = ["allow access to this file?"] },
+  { contains = ["allow access to this url?"] },
+  { contains = ["allow sandbox bypass for command execution?"] },
+  { contains = ["do you want to proceed?"] },
+  { contains = ["yes, accept this change"] },
+]
+
+[[rules]]
+id = "cancel_hint"
+state = "working"
+priority = 100
+region = "bottom(4)"
+contains = ["esc to cancel"]
+not = [{ contains = ["? for shortcuts"] }]
