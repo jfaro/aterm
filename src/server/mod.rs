@@ -642,8 +642,6 @@ impl Server {
     }
 }
 
-/// How to start a restored pane. A pane that started in the user's shell
-/// returns to it when its agent exits, instead of closing.
 fn restore_spawn_mode<'a>(pane_command: &'a str, restore_line: Option<&'a str>) -> SpawnMode<'a> {
     let from_shell = pane_command == "shell";
     match (restore_line, from_shell) {

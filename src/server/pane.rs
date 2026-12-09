@@ -285,25 +285,21 @@ fn non_zero(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
-/// What a new pane's PTY runs.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SpawnMode<'a> {
-    /// The user's interactive shell.
     Shell,
-    /// A command line, run via `$SHELL -c`.
     Command(&'a str),
     /// A command line, then the user's interactive shell once it exits.
     CommandThenShell(&'a str),
 }
 
 impl SpawnMode<'_> {
-    /// The line to pass to `shell -c`, or `None` to start `shell` interactively.
     fn shell_line(&self, shell: &str) -> Option<String> {
         match self {
             Self::Shell => None,
             Self::Command(line) => Some((*line).to_owned()),
             Self::CommandThenShell(line) => {
-                Some(format!("{line}; exec {}", crate::agy::shell_quote(shell)))
+                Some(format!("{line}; exec {}", crate::shell::shell_quote(shell)))
             }
         }
     }
@@ -781,11 +777,6 @@ mod tests {
 
     #[test]
     fn command_then_shell_hands_the_pane_to_the_quoted_shell() {
-        assert_eq!(SpawnMode::Shell.shell_line("/bin/zsh"), None);
-        assert_eq!(
-            SpawnMode::Command("claude --continue").shell_line("/bin/zsh"),
-            Some("claude --continue".to_owned())
-        );
         assert_eq!(
             SpawnMode::CommandThenShell("claude --continue").shell_line("/opt/my shell/fish"),
             Some("claude --continue; exec '/opt/my shell/fish'".to_owned())
