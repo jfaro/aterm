@@ -69,6 +69,7 @@ use crate::protocol::unix_millis;
 use crate::session;
 use crate::session::SavedSession;
 use pane::PaneRuntime;
+use pane::SpawnMode;
 use pane::SpawnSpec;
 use pane::Terminal;
 use state::AppState;
@@ -207,7 +208,9 @@ impl Server {
         let id = inner.state.allocate_id();
         let runtime = PaneRuntime::spawn(SpawnSpec {
             id,
-            command: command.as_deref(),
+            mode: command
+                .as_deref()
+                .map_or(SpawnMode::Shell, SpawnMode::Command),
             cwd: &cwd,
             rows,
             cols,
@@ -594,18 +597,13 @@ impl Server {
                 .agent
                 .as_deref()
                 .and_then(ResumableAgent::from_manifest_id);
-            let command = if let Some(agent) = resumable {
-                Some(agent.restore_command(pane.agent_session.as_ref(), &pane.command))
-            } else if pane.command == "shell" {
-                None
-            } else {
-                Some(pane.command.clone())
-            };
+            let restore_line = resumable
+                .map(|agent| agent.restore_command(pane.agent_session.as_ref(), &pane.command));
 
             let id = inner.state.allocate_id();
             let runtime = match PaneRuntime::spawn(SpawnSpec {
                 id,
-                command: command.as_deref(),
+                mode: restore_spawn_mode(&pane.command, restore_line.as_deref()),
                 cwd: &cwd,
                 rows: pane.rows,
                 cols: pane.cols,
@@ -641,6 +639,18 @@ impl Server {
             }
             inner.runtimes.insert(id, runtime);
         }
+    }
+}
+
+/// How to start a restored pane. A pane that started in the user's shell
+/// returns to it when its agent exits, instead of closing.
+fn restore_spawn_mode<'a>(pane_command: &'a str, restore_line: Option<&'a str>) -> SpawnMode<'a> {
+    let from_shell = pane_command == "shell";
+    match (restore_line, from_shell) {
+        (Some(line), true) => SpawnMode::CommandThenShell(line),
+        (Some(line), false) => SpawnMode::Command(line),
+        (None, true) => SpawnMode::Shell,
+        (None, false) => SpawnMode::Command(pane_command),
     }
 }
 
@@ -931,6 +941,21 @@ mod tests {
         assert_eq!(last_lines("a\nb\nc\n\n\n", Some(2)), "b\nc");
         assert_eq!(last_lines("a\nb", Some(10)), "a\nb");
         assert_eq!(last_lines("a\n", None), "a\n");
+    }
+
+    #[test]
+    fn restore_returns_shell_launched_panes_to_their_shell() {
+        let agent = Some("claude --continue");
+        assert_eq!(
+            restore_spawn_mode("shell", agent),
+            SpawnMode::CommandThenShell("claude --continue")
+        );
+        assert_eq!(
+            restore_spawn_mode("claude --model x", agent),
+            SpawnMode::Command("claude --continue")
+        );
+        assert_eq!(restore_spawn_mode("shell", None), SpawnMode::Shell);
+        assert_eq!(restore_spawn_mode("htop", None), SpawnMode::Command("htop"));
     }
 
     #[test]

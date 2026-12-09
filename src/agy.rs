@@ -272,7 +272,8 @@ fn shell_join(argv: &[String]) -> String {
         .join(" ")
 }
 
-fn shell_quote(arg: &str) -> String {
+/// Quotes `arg` as one POSIX shell word.
+pub(crate) fn shell_quote(arg: &str) -> String {
     let is_safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if !arg.is_empty() && arg.chars().all(is_safe) {
         return arg.to_owned();
