@@ -67,7 +67,7 @@ Prefix is `ctrl-b`, followed by:
 | `f`           | new folder (asks for its name)                      |
 | `n`/`j`/`↓`   | next pane or folder                                 |
 | `p`/`k`/`↑`   | previous pane or folder                             |
-| `1`–`9`       | focus pane by position                              |
+| `1`–`9`       | focus pane by number; another digit within 600 ms picks 10+ (`1` `2` → 12) |
 | `J`/`shift-↓` | move focused pane down, into the next folder at its end |
 | `K`/`shift-↑` | move focused pane up, into the previous folder at its start |
 | `r`           | rename the selected pane or folder                  |

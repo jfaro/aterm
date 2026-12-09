@@ -131,10 +131,10 @@ pub const PREFIX_BINDINGS: &[PrefixBinding] = &[
         action: PrefixAction::FocusPrev,
     },
     PrefixBinding {
-        matches: |key| matches!(key.code, KeyCode::Char('1'..='9')),
+        matches: |key| matches!(key.code, KeyCode::Char('0'..='9')),
         hint: None,
         help_keys: "1–9",
-        help_desc: "focus pane by position",
+        help_desc: "focus pane by number (a quick second digit picks 10+)",
         action: PrefixAction::FocusIndex,
     },
     PrefixBinding {

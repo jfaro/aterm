@@ -10,6 +10,7 @@ use std::io::Write;
 use std::io::stdout;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -243,7 +244,18 @@ impl App {
     async fn on_key(&mut self, key: KeyEvent) {
         self.view.message = None;
         self.view.selection = None;
-        match std::mem::replace(&mut self.view.mode, Mode::Normal) {
+        let mode = std::mem::replace(&mut self.view.mode, Mode::Normal);
+        // iTerm's Cmd+digit sends the prefix before every digit, so a prefix and
+        // then a digit both keep a pane number open.
+        let extends_pane_number = match mode {
+            Mode::Normal => input::is_prefix(&key),
+            Mode::Prefix => matches!(key.code, KeyCode::Char('0'..='9')),
+            _ => false,
+        };
+        if !extends_pane_number {
+            self.view.pending_pane_number = None;
+        }
+        match mode {
             Mode::Normal => self.on_normal_key(key).await,
             Mode::Prefix => self.on_prefix_command(key).await,
             Mode::Resize => self.on_resize_key(key),
@@ -473,11 +485,11 @@ impl App {
             PrefixAction::FocusNext => self.change_focus(|view| view.cycle_focus(1)),
             PrefixAction::FocusPrev => self.change_focus(|view| view.cycle_focus(-1)),
             PrefixAction::FocusIndex => {
-                let KeyCode::Char(digit @ '1'..='9') = key.code else {
+                let Some(digit) = key.code.as_char().and_then(|c| c.to_digit(10)) else {
                     return;
                 };
-                let index = digit as usize - '1' as usize;
-                self.change_focus(|view| view.focus_index(index));
+                let now = Instant::now();
+                self.change_focus(|view| view.focus_pane_digit(digit as usize, now));
             }
             // Deleting a folder moves its panes to the top level; it never closes them.
             PrefixAction::CloseOrDelete => match (self.view.selected_folder, self.view.focused) {

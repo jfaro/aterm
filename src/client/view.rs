@@ -1,5 +1,7 @@
 //! Client presentation state: pure data, mutated only by the event loop.
 
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 use ratatui::layout::Constraint;
@@ -27,6 +29,9 @@ const MIN_PANE_EXTENT: u16 = 20;
 
 /// Rows the pane keeps when the sidebar is docked at the bottom.
 const MIN_PANE_ROWS: u16 = 6;
+
+/// How soon after one pane-number digit another must come to extend the number.
+pub const PANE_NUMBER_WINDOW: Duration = Duration::from_millis(600);
 
 /// Where the sidebar is drawn relative to the pane.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +87,12 @@ impl PromptKind {
             Self::RenameFolder(_) => "rename folder",
         }
     }
+}
+
+/// A pane number that a further digit before `until` extends.
+pub struct PendingPaneNumber {
+    pub number: usize,
+    pub until: Instant,
 }
 
 pub struct Toast {
@@ -186,6 +197,9 @@ pub struct View {
     /// Brief notice shown in the pane's corner until it expires.
     pub toast: Option<Toast>,
 
+    /// Pane number focused by the last digit, while another digit can still extend it.
+    pub pending_pane_number: Option<PendingPaneNumber>,
+
     /// How the next key is interpreted.
     pub mode: Mode,
 
@@ -209,6 +223,7 @@ impl View {
             alternate_screen: false,
             selection: None,
             toast: None,
+            pending_pane_number: None,
             mode: Mode::Normal,
             message: None,
             sidebar,
@@ -362,6 +377,37 @@ impl View {
         }
     }
 
+    /// Focuses the pane numbered by the pending number with `digit` appended,
+    /// or by `digit` alone once the window has closed or no such pane exists.
+    /// Focus moves on every digit, so no key press waits on the window.
+    pub fn focus_pane_digit(&mut self, digit: usize, now: Instant) {
+        let count = self.visible_pane_count();
+        let extended = self
+            .pending_pane_number
+            .take()
+            .filter(|pending| now < pending.until)
+            .map(|pending| pending.number * 10 + digit)
+            .filter(|&number| number <= count);
+        let number = extended.unwrap_or(digit);
+        if number == 0 {
+            return;
+        }
+        self.focus_index(number - 1);
+        if number * 10 <= count {
+            self.pending_pane_number = Some(PendingPaneNumber {
+                number,
+                until: now + PANE_NUMBER_WINDOW,
+            });
+        }
+    }
+
+    fn visible_pane_count(&self) -> usize {
+        self.rows()
+            .into_iter()
+            .filter(|row| matches!(row, Row::Pane(_)))
+            .count()
+    }
+
     /// Selects `row`: a folder highlights it, a pane focuses it.
     pub fn select(&mut self, row: Row) {
         match row {
@@ -502,6 +548,45 @@ mod tests {
         assert_eq!(view.focused, Some(3));
         assert!(view.set_panes(vec![], vec![]));
         assert_eq!(view.focused, None);
+    }
+
+    fn view_with_panes(count: PaneId) -> View {
+        let mut view = View::new(Sidebar::default());
+        view.set_panes((1..=count).map(pane).collect(), vec![]);
+        view
+    }
+
+    #[test]
+    fn pane_digits_within_window_chain_into_one_number() {
+        let mut view = view_with_panes(14);
+        let now = Instant::now();
+        view.focus_pane_digit(1, now);
+        assert_eq!(view.focused, Some(1));
+        view.focus_pane_digit(2, now);
+        assert_eq!(view.focused, Some(12));
+
+        view.focus_pane_digit(1, now);
+        view.focus_pane_digit(0, now);
+        assert_eq!(view.focused, Some(10));
+    }
+
+    #[test]
+    fn pane_digit_starts_over_when_number_cannot_extend() {
+        let mut view = view_with_panes(14);
+        let now = Instant::now();
+
+        view.focus_pane_digit(1, now);
+        view.focus_pane_digit(2, now + PANE_NUMBER_WINDOW);
+        assert_eq!(view.focused, Some(2), "window closed");
+
+        view.focus_pane_digit(1, now);
+        view.focus_pane_digit(9, now);
+        assert_eq!(view.focused, Some(9), "no pane 19");
+
+        let mut view = view_with_panes(9);
+        view.focus_pane_digit(1, now);
+        view.focus_pane_digit(2, now);
+        assert_eq!(view.focused, Some(2), "no pane 10+");
     }
 
     #[test]
