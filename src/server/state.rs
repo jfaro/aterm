@@ -242,6 +242,14 @@ impl AppState {
         true
     }
 
+    pub fn set_cwd(&mut self, id: PaneId, cwd: String) -> bool {
+        let Some(pane) = self.panes.get_mut(&id).filter(|pane| pane.cwd != cwd) else {
+            return false;
+        };
+        pane.cwd = cwd;
+        true
+    }
+
     pub fn set_archived(&mut self, id: PaneId, archived: bool) -> Option<&PaneInfo> {
         let pane = self.panes.get_mut(&id)?;
         pane.archived = archived;
@@ -328,10 +336,15 @@ pub fn auto_label(title: &str, agent: Option<&str>, command: &str, cwd: &str) ->
     let Some(agent) = agent else {
         return program_name(command);
     };
-    match Path::new(cwd).file_name().and_then(|dir| dir.to_str()) {
-        Some(dir) => format!("{agent} ({dir})"),
-        None => agent.to_owned(),
+    let dir = Path::new(cwd)
+        .file_name()
+        .and_then(|dir| dir.to_str())
+        .map(clean_title)
+        .unwrap_or_default();
+    if dir.is_empty() {
+        return agent.to_owned();
     }
+    format!("{agent} ({dir})")
 }
 
 /// Basename of the program in a command line, e.g. `claude` for
@@ -608,5 +621,24 @@ mod tests {
         assert!(pane.auto_named);
         assert_eq!(pane.name, "test");
         assert!(!state.refresh_auto_name(999, "x"));
+    }
+
+    #[test]
+    fn auto_label_follows_cwd_changes() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(PaneInfo {
+            agent: Some("agy".into()),
+            cwd: "/work/sources".into(),
+            ..pane(id)
+        });
+
+        assert!(state.refresh_auto_name(id, ""));
+        assert_eq!(state.get(id).unwrap().name, "agy (sources)");
+
+        assert!(state.set_cwd(id, "/work/aterm".into()));
+        assert!(!state.set_cwd(id, "/work/aterm".into()));
+        assert!(state.refresh_auto_name(id, ""));
+        assert_eq!(state.get(id).unwrap().name, "agy (aterm)");
     }
 }
