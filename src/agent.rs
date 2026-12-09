@@ -8,8 +8,10 @@ use serde::Serialize;
 use crate::agy;
 use crate::claude;
 
-/// An agent conversation id. Always a UUID, so it is safe to put on a shell
-/// command line and in a file name.
+/// An agent conversation id: a UUID (Claude, agy) or an OpenCode id such as
+/// `ses_da31779aeffeoahL7CeyadTFj8` (`ses_`, 12 lowercase hex digits, 14
+/// ASCII alphanumerics). Both are safe to put on a shell command line and in a
+/// file name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct SessionId(String);
@@ -18,17 +20,29 @@ impl TryFrom<String> for SessionId {
     type Error = String;
 
     fn try_from(id: String) -> Result<Self, String> {
-        let is_uuid = id.len() == 36
-            && id.char_indices().all(|(i, c)| match i {
-                8 | 13 | 18 | 23 => c == '-',
-                _ => c.is_ascii_hexdigit(),
-            });
-        if is_uuid {
+        if is_uuid(&id) || is_opencode_id(&id) {
             Ok(Self(id))
         } else {
             Err(format!("not a session id: {id:?}"))
         }
     }
+}
+
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn is_opencode_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("ses_").filter(|rest| rest.len() == 26) else {
+        return false;
+    };
+    let (hex, tail) = rest.split_at(12);
+    hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && tail.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 impl From<SessionId> for String {
@@ -93,16 +107,29 @@ mod tests {
     use super::*;
 
     const A: &str = "11111111-2222-4333-8444-555555555555";
+    const OPENCODE: &str = "ses_da31779aeffeoahL7CeyadTFj8";
 
     #[test]
-    fn session_id_must_be_a_uuid() {
-        assert_eq!(SessionId::try_from(A.to_owned()).unwrap().to_string(), A);
+    fn session_id_must_be_a_uuid_or_an_opencode_id() {
+        for good in [A, OPENCODE] {
+            assert_eq!(
+                SessionId::try_from(good.to_owned()).unwrap().to_string(),
+                good
+            );
+        }
         for bad in [
             "",
             "latest",
             &A[1..],
             &format!("{A}; rm -rf ~"),
             &A.replace('-', "x"),
+            &format!("{OPENCODE}; rm -rf ~"),
+            &OPENCODE[..OPENCODE.len() - 1],
+            "ses_da31779aeffeoahL7Cey/../../x",
+            "ses_da31779aeffeoahL7Cey$(id)xx",
+            "ses_DA31779AEFFEoahL7CeyadTFj8",
+            "ses_da31779aeffeoahL7CeyadT_j8",
+            "xxx_da31779aeffeoahL7CeyadTFj8",
         ] {
             assert!(SessionId::try_from(bad.to_owned()).is_err(), "{bad:?}");
         }
