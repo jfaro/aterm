@@ -1,12 +1,14 @@
 //! Agents whose conversations aterm can resume after a server restart.
 
 use std::fmt;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::agy;
 use crate::claude;
+use crate::opencode;
 
 /// An agent conversation id: a UUID (Claude, agy) or an OpenCode id such as
 /// `ses_da31779aeffeoahL7CeyadTFj8` (`ses_`, 12 lowercase hex digits, 14
@@ -57,11 +59,20 @@ impl fmt::Display for SessionId {
     }
 }
 
+/// What aterm can observe of a pane whose foreground agent is being identified.
+pub struct LivePane<'a> {
+    /// Processes in the pane's foreground process group.
+    pub pids: &'a [i32],
+    pub window_title: &'a str,
+    pub cwd: Option<&'a Path>,
+}
+
 /// An agent that keeps per-conversation state aterm can resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumableAgent {
     Claude,
     Agy,
+    OpenCode,
 }
 
 impl ResumableAgent {
@@ -70,15 +81,19 @@ impl ResumableAgent {
         match id {
             "claude" => Some(Self::Claude),
             "agy" => Some(Self::Agy),
+            "opencode" => Some(Self::OpenCode),
             _ => None,
         }
     }
 
-    /// The conversation the agent process among `pids` is running right now.
-    pub fn live_session(self, pids: &[i32]) -> Option<SessionId> {
+    /// The conversation the agent in `pane` is running right now.
+    pub fn live_session(self, pane: &LivePane) -> Option<SessionId> {
         match self {
-            Self::Claude => claude::live_session(&claude::config_dir(), pids),
-            Self::Agy => agy::live_session(&agy::data_dir(), pids),
+            Self::Claude => claude::live_session(&claude::config_dir(), pane.pids),
+            Self::Agy => agy::live_session(&agy::data_dir(), pane.pids),
+            Self::OpenCode => {
+                opencode::live_session(&opencode::database(), pane.window_title, pane.cwd)
+            }
         }
     }
 
@@ -88,16 +103,18 @@ impl ResumableAgent {
         match self {
             Self::Claude => None,
             Self::Agy => agy::conversation_title(&agy::data_dir(), session),
+            Self::OpenCode => opencode::conversation_title(&opencode::database(), session),
         }
     }
 
     /// Command that brings back a pane's own conversation.
     ///
-    /// `pane_command` is how the pane was launched; `agy` keeps its flags.
+    /// `pane_command` is how the pane was launched; `agy` and `opencode` keep its flags.
     pub fn restore_command(self, session: Option<&SessionId>, pane_command: &str) -> String {
         match self {
             Self::Claude => claude::restore_command(&claude::config_dir(), session),
             Self::Agy => agy::restore_command(&agy::data_dir(), session, pane_command),
+            Self::OpenCode => opencode::restore_command(session, pane_command),
         }
     }
 }

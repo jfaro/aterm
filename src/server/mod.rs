@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 
+use crate::agent::LivePane;
 use crate::agent::ResumableAgent;
 use crate::detect::AgentState;
 use crate::detect::Detection;
@@ -502,9 +503,13 @@ impl Server {
                 known_session.is_some() && pgid.is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
             let lookup = force || !confirmed;
             let agent_session = if lookup {
-                group
-                    .zip(resumable)
-                    .and_then(|(group, resumable)| resumable.live_session(&group.pids))
+                group.zip(resumable).and_then(|(group, resumable)| {
+                    resumable.live_session(&LivePane {
+                        pids: &group.pids,
+                        window_title: &terminal.title(),
+                        cwd: live_cwd.as_deref().map(Path::new),
+                    })
+                })
             } else {
                 None
             };
