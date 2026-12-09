@@ -595,7 +595,7 @@ impl Server {
                 .as_deref()
                 .and_then(ResumableAgent::from_manifest_id);
             let command = if let Some(agent) = resumable {
-                Some(agent.restore_command(pane.agent_session.as_ref()))
+                Some(agent.restore_command(pane.agent_session.as_ref(), &pane.command))
             } else if pane.command == "shell" {
                 None
             } else {

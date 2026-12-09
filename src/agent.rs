@@ -69,10 +69,12 @@ impl ResumableAgent {
     }
 
     /// Command that brings back a pane's own conversation.
-    pub fn restore_command(self, session: Option<&SessionId>) -> String {
+    ///
+    /// `pane_command` is how the pane was launched; `agy` keeps its flags.
+    pub fn restore_command(self, session: Option<&SessionId>, pane_command: &str) -> String {
         match self {
             Self::Claude => claude::restore_command(&claude::config_dir(), session),
-            Self::Agy => agy::restore_command(&agy::data_dir(), session),
+            Self::Agy => agy::restore_command(&agy::data_dir(), session, pane_command),
         }
     }
 }

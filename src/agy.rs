@@ -145,26 +145,139 @@ fn open_paths(_pid: i32) -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Flags that select a conversation, replaced on restore by `--resume <id>`.
+const CONVERSATION_FLAGS: [&str; 3] = ["-c", "--continue", "--new-project"];
+
+/// Conversation-selecting flags that take a value.
+const CONVERSATION_VALUE_FLAGS: [&str; 3] = ["-r", "--resume", "--conversation"];
+
 /// Command that brings back an `agy` pane's own conversation.
 ///
+/// The launch flags in `pane_command` are kept, minus any that select a
+/// conversation. A `pane_command` that is not an `agy` invocation (such as
+/// `shell`, when `agy` was typed into a shell) restores plain `agy`.
+///
 /// - Known id with a conversation file: `--resume` it, keeping the same id.
-/// - Known id without one (never prompted): plain `agy`, since `--resume`
-///   would fail on a missing conversation and close the pane.
-/// - Unknown id (session saved before ids were tracked): `--continue`, the
-///   most recent conversation.
-pub fn restore_command(data_dir: &Path, session: Option<&SessionId>) -> String {
-    let Some(id) = session else {
-        return "agy --continue".to_owned();
-    };
-    if data_dir
-        .join("conversations")
-        .join(format!("{id}.db"))
-        .is_file()
+/// - Otherwise no conversation flag: `--continue` would match an ancestor
+///   workspace's conversation and hijack an unrelated one.
+pub fn restore_command(data_dir: &Path, session: Option<&SessionId>, pane_command: &str) -> String {
+    let mut argv = launch_argv(pane_command);
+    if let Some(id) = session
+        && data_dir
+            .join("conversations")
+            .join(format!("{id}.db"))
+            .is_file()
     {
-        format!("agy --resume {id}")
-    } else {
-        "agy".to_owned()
+        argv.push("--resume".to_owned());
+        argv.push(id.to_string());
     }
+    shell_join(&argv)
+}
+
+/// The `agy` argv in `pane_command` without conversation-selecting flags, or
+/// just `agy` when `pane_command` does not launch `agy` directly.
+fn launch_argv(pane_command: &str) -> Vec<String> {
+    let plain = || vec!["agy".to_owned()];
+    let Some(words) = shell_split(pane_command) else {
+        return plain();
+    };
+    let Some((program, args)) = words.split_first() else {
+        return plain();
+    };
+    if Path::new(program).file_name() != Some("agy".as_ref()) {
+        return plain();
+    }
+
+    let mut argv = vec![program.clone()];
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
+        if CONVERSATION_FLAGS.contains(&arg.as_str()) {
+            continue;
+        }
+        if CONVERSATION_VALUE_FLAGS.contains(&flag) {
+            if flag == arg {
+                args.next();
+            }
+            continue;
+        }
+        argv.push(arg.clone());
+    }
+    argv
+}
+
+/// Splits `input` into words with POSIX quoting: single quotes, double quotes
+/// and backslash escapes. `None` on an unterminated quote or trailing
+/// backslash.
+fn shell_split(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    words.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\' | '$' | '`') => word.push(c),
+                            c => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                word.push(chars.next()?);
+            }
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// Joins `argv` into one command line that [`shell_split`] and POSIX shells
+/// read back as the same words.
+fn shell_join(argv: &[String]) -> String {
+    argv.iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(arg: &str) -> String {
+    let is_safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
+    if !arg.is_empty() && arg.chars().all(is_safe) {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -199,17 +312,88 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn restore_with_db(test: &str, session: &str, pane_command: &str) -> String {
+        let dir = temp_data(test);
+        std::fs::write(dir.join(format!("conversations/{A}.db")), "").unwrap();
+        let restored = restore_command(&dir, Some(&id(session)), pane_command);
+        std::fs::remove_dir_all(&dir).unwrap();
+        restored
+    }
+
     #[test]
-    fn restore_resumes_each_panes_own_conversation() {
-        let dir = temp_data("restore");
+    fn restore_keeps_launch_flags_and_resumes_own_conversation() {
+        assert_eq!(
+            restore_with_db(
+                "flags",
+                A,
+                "agy --model gemini-4-neon-low --dangerously-skip-permissions"
+            ),
+            format!("agy --model gemini-4-neon-low --dangerously-skip-permissions --resume {A}")
+        );
+    }
+
+    #[test]
+    fn restore_replaces_conversation_flags() {
+        let stale = "00000000-0000-4000-8000-000000000000";
+        assert_eq!(
+            restore_with_db(
+                "replace",
+                A,
+                &format!("agy -c --resume {stale} --model gemini-4-neon-high")
+            ),
+            format!("agy --model gemini-4-neon-high --resume {A}")
+        );
+        assert_eq!(
+            restore_with_db(
+                "equals",
+                A,
+                &format!("agy --conversation={stale} --add-dir '/tmp/my dir'")
+            ),
+            format!("agy --add-dir '/tmp/my dir' --resume {A}")
+        );
+    }
+
+    #[test]
+    fn restore_without_conversation_file_never_continues() {
+        let dir = temp_data("no-file");
+        let command = "agy --model gemini-4-neon-low";
+
+        assert_eq!(restore_command(&dir, None, command), command);
+        assert_eq!(restore_command(&dir, Some(&id(B)), command), command);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restore_from_shell_pane_launches_plain_agy() {
+        let dir = temp_data("shell");
         std::fs::write(dir.join(format!("conversations/{A}.db")), "").unwrap();
 
         assert_eq!(
-            restore_command(&dir, Some(&id(A))),
+            restore_command(&dir, Some(&id(A)), "shell"),
             format!("agy --resume {A}")
         );
-        assert_eq!(restore_command(&dir, Some(&id(B))), "agy");
-        assert_eq!(restore_command(&dir, None), "agy --continue");
+        assert_eq!(restore_command(&dir, None, "shell"), "agy");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shell_join_round_trips_through_shell_split() {
+        let argv: Vec<String> = [
+            "agy",
+            "--settings",
+            r#"{"a": "it's"}"#,
+            "",
+            "$HOME/x y",
+            "back\\slash",
+        ]
+        .map(str::to_owned)
+        .into();
+
+        assert_eq!(shell_split(&shell_join(&argv)), Some(argv));
+        assert_eq!(
+            shell_split(r#"a "b \" c" d\ e"#).unwrap(),
+            ["a", "b \" c", "d e"]
+        );
+        assert_eq!(shell_split("'unterminated"), None);
     }
 }
