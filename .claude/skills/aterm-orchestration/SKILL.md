@@ -17,9 +17,14 @@ unset, this skill doesn't apply — you're not inside aterm.
 
 ```sh
 aterm pane create -- claude            # prints the new pane's id, e.g. "4"
+aterm pane create -- agy
 aterm pane create --folder 1 -- claude # start it inside folder 1 instead of top level
 aterm pane create --cwd /path/to/repo -- claude
 ```
+
+`codex` and `agy` work with the same CLI and the same `aterm agent wait`.
+To let `agy` load this skill, symlink it into
+`~/.gemini/config/skills/aterm-orchestration`.
 
 Use a folder to group a task's panes together (`aterm folder create <name>`
 prints a folder id).

@@ -14,7 +14,7 @@ jobs:
 
       - name: Ensure Cargo.toml's version changed
         run: |
-          base_version=$(git show "${{ github.event.pull_request.base.sha }}:Cargo.toml" | grep -m1 '^version = ')
+          base_version=$(git show "origin/master:Cargo.toml" | grep -m1 '^version = ')
           head_version=$(grep -m1 '^version = ' Cargo.toml)
           if [ "$base_version" = "$head_version" ]; then
             echo "::error file=Cargo.toml::bump the version (still $head_version)"
