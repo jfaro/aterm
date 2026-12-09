@@ -447,7 +447,7 @@ impl Server {
     /// Re-detects the agent and status of panes with new output (or all panes
     /// when `force`), emitting an event for each change.
     fn detect(&self, last_seq: &mut HashMap<PaneId, u64>, force: bool) {
-        let candidates: Vec<(PaneId, Arc<Terminal>, Option<i32>, bool)> = {
+        let candidates: Vec<_> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .runtimes
@@ -465,6 +465,10 @@ impl Server {
                         Arc::clone(&runtime.terminal),
                         runtime.foreground_pgid(),
                         has_session,
+                        runtime
+                            .pid()
+                            .and_then(pane::live_cwd)
+                            .map(|cwd| cwd.display().to_string()),
                     )
                 })
                 .collect()
@@ -474,7 +478,7 @@ impl Server {
         }
 
         let groups = process::process_groups();
-        for (id, terminal, pgid, has_session) in candidates {
+        for (id, terminal, pgid, has_session, live_cwd) in candidates {
             last_seq.insert(id, terminal.output_seq());
             let group = pgid.and_then(|pgid| groups.get(&pgid));
             let manifest = group.and_then(|group| {
@@ -516,6 +520,9 @@ impl Server {
                 );
                 if let Some((owner, session)) = agent_session {
                     inner.state.set_agent_session(id, owner, session);
+                }
+                if let Some(cwd) = live_cwd {
+                    inner.state.set_cwd(id, cwd);
                 }
                 let renamed = inner
                     .state

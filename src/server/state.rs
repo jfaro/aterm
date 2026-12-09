@@ -1,6 +1,7 @@
 //! Pure server state: no PTYs, threads or I/O, so it is trivially testable.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -220,7 +221,7 @@ impl AppState {
                 pane.auto_named = false;
             }
             None => {
-                pane.name = auto_label(title, pane.agent.as_deref(), &pane.command);
+                pane.name = auto_label(title, pane.agent.as_deref(), &pane.command, &pane.cwd);
                 pane.auto_named = true;
             }
         }
@@ -233,11 +234,19 @@ impl AppState {
         let Some(pane) = self.panes.get_mut(&id).filter(|pane| pane.auto_named) else {
             return false;
         };
-        let label = auto_label(title, pane.agent.as_deref(), &pane.command);
+        let label = auto_label(title, pane.agent.as_deref(), &pane.command, &pane.cwd);
         if pane.name == label {
             return false;
         }
         pane.name = label;
+        true
+    }
+
+    pub fn set_cwd(&mut self, id: PaneId, cwd: String) -> bool {
+        let Some(pane) = self.panes.get_mut(&id).filter(|pane| pane.cwd != cwd) else {
+            return false;
+        };
+        pane.cwd = cwd;
         true
     }
 
@@ -317,13 +326,25 @@ fn folder_name(name: &str) -> Result<String> {
 }
 
 /// Name for a pane the user hasn't named: its window title, else the agent
-/// running in it, else the program it was started with.
-pub fn auto_label(title: &str, agent: Option<&str>, command: &str) -> String {
+/// running in it with its directory (`agy (aterm)`), else the program it was
+/// started with.
+pub fn auto_label(title: &str, agent: Option<&str>, command: &str, cwd: &str) -> String {
     let title = clean_title(title);
     if !title.is_empty() {
         return title;
     }
-    agent.map_or_else(|| program_name(command), str::to_owned)
+    let Some(agent) = agent else {
+        return program_name(command);
+    };
+    let dir = Path::new(cwd)
+        .file_name()
+        .and_then(|dir| dir.to_str())
+        .map(clean_title)
+        .unwrap_or_default();
+    if dir.is_empty() {
+        return agent.to_owned();
+    }
+    format!("{agent} ({dir})")
 }
 
 /// Basename of the program in a command line, e.g. `claude` for
@@ -566,13 +587,20 @@ mod tests {
     #[test]
     fn auto_label_prefers_title_then_agent_then_program() {
         assert_eq!(
-            auto_label("⠋ Fix the tests ", Some("claude"), "claude"),
+            auto_label("⠋ Fix the tests ", Some("claude"), "claude", "/work/aterm"),
             "Fix the tests"
         );
-        assert_eq!(auto_label("~/src\x07", None, "shell"), "~/src");
-        assert_eq!(auto_label(" ✳ ", Some("codex"), "shell"), "codex");
-        assert_eq!(auto_label("", None, "/opt/bin/claude --resume"), "claude");
-        assert_eq!(auto_label("", None, "shell"), "shell");
+        assert_eq!(auto_label("~/src\x07", None, "shell", "/"), "~/src");
+        assert_eq!(
+            auto_label(" ✳ ", Some("agy"), "shell", "/work/aterm"),
+            "agy (aterm)"
+        );
+        assert_eq!(auto_label("", Some("codex"), "shell", "/"), "codex");
+        assert_eq!(
+            auto_label("", None, "/opt/bin/claude --resume", "/work/aterm"),
+            "claude"
+        );
+        assert_eq!(auto_label("", None, "shell", "/"), "shell");
     }
 
     #[test]
@@ -593,5 +621,24 @@ mod tests {
         assert!(pane.auto_named);
         assert_eq!(pane.name, "test");
         assert!(!state.refresh_auto_name(999, "x"));
+    }
+
+    #[test]
+    fn auto_label_follows_cwd_changes() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(PaneInfo {
+            agent: Some("agy".into()),
+            cwd: "/work/sources".into(),
+            ..pane(id)
+        });
+
+        assert!(state.refresh_auto_name(id, ""));
+        assert_eq!(state.get(id).unwrap().name, "agy (sources)");
+
+        assert!(state.set_cwd(id, "/work/aterm".into()));
+        assert!(!state.set_cwd(id, "/work/aterm".into()));
+        assert!(state.refresh_auto_name(id, ""));
+        assert_eq!(state.get(id).unwrap().name, "agy (aterm)");
     }
 }
