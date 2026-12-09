@@ -68,6 +68,15 @@ impl ResumableAgent {
         }
     }
 
+    /// The conversation's title, for agents that keep it out of the window
+    /// title. Claude sets the window title itself, so this is `None`.
+    pub fn conversation_title(self, session: &SessionId) -> Option<String> {
+        match self {
+            Self::Claude => None,
+            Self::Agy => agy::conversation_title(&agy::data_dir(), session),
+        }
+    }
+
     /// Command that brings back a pane's own conversation.
     ///
     /// `pane_command` is how the pane was launched; `agy` keeps its flags.

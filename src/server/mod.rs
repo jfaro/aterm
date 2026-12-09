@@ -456,15 +456,15 @@ impl Server {
                     force || last_seq.get(*id) != Some(&runtime.terminal.output_seq())
                 })
                 .map(|(id, runtime)| {
-                    let has_session = inner
+                    let known_session = inner
                         .state
                         .get(*id)
-                        .is_some_and(|pane| pane.agent_session.is_some());
+                        .and_then(|pane| pane.agent_session.clone());
                     (
                         *id,
                         Arc::clone(&runtime.terminal),
                         runtime.foreground_pgid(),
-                        has_session,
+                        known_session,
                         runtime
                             .pid()
                             .and_then(pane::live_cwd)
@@ -478,22 +478,24 @@ impl Server {
         }
 
         let groups = process::process_groups();
-        for (id, terminal, pgid, has_session, live_cwd) in candidates {
+        for (id, terminal, pgid, known_session, live_cwd) in candidates {
             last_seq.insert(id, terminal.output_seq());
             let group = pgid.and_then(|pgid| groups.get(&pgid));
             let manifest = group.and_then(|group| {
                 self.detectors
                     .identify(group.names.iter().map(String::as_str))
             });
-            let agent_session = if force || !has_session {
-                group.zip(manifest).and_then(|(group, manifest)| {
-                    let session = ResumableAgent::from_manifest_id(&manifest.id)?
-                        .live_session(&group.pids)?;
-                    Some((manifest.id.clone(), session))
-                })
+            let resumable = manifest.and_then(|m| ResumableAgent::from_manifest_id(&m.id));
+            let agent_session = if force || known_session.is_none() {
+                group
+                    .zip(resumable)
+                    .and_then(|(group, resumable)| resumable.live_session(&group.pids))
             } else {
                 None
             };
+            let conversation_title = resumable
+                .zip(agent_session.as_ref().or(known_session.as_ref()))
+                .and_then(|(resumable, session)| resumable.conversation_title(session));
             let detection = match manifest {
                 Some(manifest) => {
                     let (title, lines) = terminal.detection_snapshot();
@@ -508,7 +510,7 @@ impl Server {
                 },
             };
             let agent = manifest.map(|m| m.id.clone());
-            let title = terminal.title();
+            let title = conversation_title.unwrap_or_else(|| terminal.title());
 
             let (status_changed, renamed) = {
                 let mut inner = self.inner.lock().unwrap();
@@ -518,7 +520,7 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                if let Some((owner, session)) = agent_session {
+                if let Some((owner, session)) = agent.clone().zip(agent_session) {
                     inner.state.set_agent_session(id, owner, session);
                 }
                 if let Some(cwd) = live_cwd {

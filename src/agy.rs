@@ -2,8 +2,9 @@
 //! to resume it.
 //!
 //! `agy` holds an open file lock on `<data>/presence/<session id>.lock` for as
-//! long as a conversation is live, and stores each conversation at
-//! `<data>/conversations/<session id>.db`.
+//! long as a conversation is live, stores each conversation at
+//! `<data>/conversations/<session id>.db`, and writes its title (generated,
+//! or set with `/rename`) to `<data>/annotations/<session id>.pbtxt`.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -38,6 +39,45 @@ pub fn live_session(data_dir: &Path, pids: &[i32]) -> Option<SessionId> {
             SessionId::try_from(name.strip_suffix(".lock")?.to_owned()).ok()
         })
     })
+}
+
+/// The title of conversation `session`. `None` when it has none yet.
+pub fn conversation_title(data_dir: &Path, session: &SessionId) -> Option<String> {
+    let annotation =
+        std::fs::read_to_string(data_dir.join(format!("annotations/{session}.pbtxt"))).ok()?;
+    annotation.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("title")?.trim_start();
+        unquote(value.strip_prefix(':')?.trim())
+    })
+}
+
+/// Decodes a protobuf text-format string literal such as `"a \"b\" \303\251"`.
+fn unquote(literal: &str) -> Option<String> {
+    let mut input = literal.as_bytes().strip_prefix(b"\"")?.iter().copied();
+    let mut bytes = Vec::new();
+    loop {
+        let byte = match input.next()? {
+            b'"' => break,
+            b'\\' => match input.next()? {
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'x' => {
+                    let hex = [input.next()?, input.next()?];
+                    u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+                }
+                first @ b'0'..=b'7' => {
+                    let octal = [first, input.next()?, input.next()?];
+                    u8::from_str_radix(std::str::from_utf8(&octal).ok()?, 8).ok()?
+                }
+                escaped => escaped,
+            },
+            byte => byte,
+        };
+        bytes.push(byte);
+    }
+    let title = String::from_utf8_lossy(&bytes).into_owned();
+    (!title.trim().is_empty()).then_some(title)
 }
 
 /// Paths of the files process `pid` has open. Empty when the process is gone.
@@ -300,6 +340,23 @@ mod tests {
         assert_eq!(live_session(&dir, &[pid]), Some(id(A)));
         drop(lock);
         assert_eq!(live_session(&dir, &[pid]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn conversation_title_reads_annotation() {
+        let dir = temp_data("title");
+        std::fs::create_dir_all(dir.join("annotations")).unwrap();
+        let annotation = dir.join(format!("annotations/{A}.pbtxt"));
+
+        assert_eq!(conversation_title(&dir, &id(A)), None);
+        std::fs::write(&annotation, r#"title:"2.22.10""#).unwrap();
+        assert_eq!(conversation_title(&dir, &id(A)).as_deref(), Some("2.22.10"));
+        std::fs::write(&annotation, "title:  \"say \\\"hi\\\" caf\\303\\251\"\n").unwrap();
+        assert_eq!(
+            conversation_title(&dir, &id(A)).as_deref(),
+            Some("say \"hi\" café")
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
