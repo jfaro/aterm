@@ -26,6 +26,16 @@ aterm pane create --cwd /path/to/repo -- claude
 To let `agy` load this skill, symlink it into
 `~/.gemini/config/skills/aterm-orchestration`.
 
+The words after `--` are joined with spaces into one shell command line, so
+pass an argument holding spaces or JSON inside a single quoted string:
+
+```sh
+aterm pane create -- "agy --settings '{\"toolPermission\":\"request-review\"}'"
+```
+
+`agy` asks whether to trust a directory it hasn't opened before, which shows
+as `blocked`. `aterm pane send-keys 4 enter` trusts it.
+
 Use a folder to group a task's panes together (`aterm folder create <name>`
 prints a folder id).
 
@@ -45,6 +55,9 @@ aterm pane read 4 --lines 50                      # read its terminal output
 
 Agent status is one of `working`, `blocked`, `idle`. Poll with `aterm pane
 read` or `aterm pane list` instead of guessing timing.
+
+`aterm pane read` returns only the visible screen. For a result longer than
+a screen, ask the agent to write it to a file and read the file.
 
 ## Cleaning up
 
