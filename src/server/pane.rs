@@ -285,9 +285,29 @@ fn non_zero(n: u16) -> NonZeroU16 {
     NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SpawnMode<'a> {
+    Shell,
+    Command(&'a str),
+    /// A command line, then the user's interactive shell once it exits.
+    CommandThenShell(&'a str),
+}
+
+impl SpawnMode<'_> {
+    fn shell_line(&self, shell: &str) -> Option<String> {
+        match self {
+            Self::Shell => None,
+            Self::Command(line) => Some((*line).to_owned()),
+            Self::CommandThenShell(line) => {
+                Some(format!("{line}; exec {}", crate::shell::shell_quote(shell)))
+            }
+        }
+    }
+}
+
 pub struct SpawnSpec<'a> {
     pub id: PaneId,
-    pub command: Option<&'a str>,
+    pub mode: SpawnMode<'a>,
     pub cwd: &'a Path,
     pub rows: u16,
     pub cols: u16,
@@ -302,8 +322,8 @@ pub struct PaneRuntime {
 }
 
 impl PaneRuntime {
-    /// Starts `command` (or the user's shell) in a new PTY. A command runs via
-    /// `$SHELL -c` so it gets the same PATH and quoting rules as typing it.
+    /// Starts `spec.mode` in a new PTY. A command runs via `$SHELL -c` so it
+    /// gets the same PATH and quoting rules as typing it.
     pub fn spawn(spec: SpawnSpec) -> Result<Self> {
         let pty = native_pty_system()
             .openpty(PtySize {
@@ -316,8 +336,8 @@ impl PaneRuntime {
 
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         let mut command = CommandBuilder::new(&shell);
-        if let Some(line) = spec.command {
-            command.args(["-c", line]);
+        if let Some(line) = spec.mode.shell_line(&shell) {
+            command.args(["-c", &line]);
         }
         command.cwd(spec.cwd);
         command.env("TERM", "xterm-256color");
@@ -455,6 +475,7 @@ fn pump_output(mut reader: Box<dyn Read + Send>, terminal: &Terminal, writer: &P
 #[cfg(test)]
 mod tests {
     use super::SCROLLBACK_LINES;
+    use super::SpawnMode;
     use super::Terminal;
 
     /// Output covering what history views must reproduce: SGR colors (16, 256
@@ -751,6 +772,14 @@ mod tests {
         assert_eq!(
             crate::keys::encode_paste(text, terminal.bracketed_paste()),
             b"one\rtwo"
+        );
+    }
+
+    #[test]
+    fn command_then_shell_hands_the_pane_to_the_quoted_shell() {
+        assert_eq!(
+            SpawnMode::CommandThenShell("claude --continue").shell_line("/opt/my shell/fish"),
+            Some("claude --continue; exec '/opt/my shell/fish'".to_owned())
         );
     }
 }
