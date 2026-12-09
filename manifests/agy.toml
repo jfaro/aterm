@@ -31,6 +31,7 @@ state = "working"
 priority = 200
 region = "bottom(20)"
 regex = ['(?m)^[ \t]*[\x{2800}-\x{28FF}] +\S']
+not = [{ contains = ["? for shortcuts"] }]
 
 [[rules]]
 id = "queued_message_hint"

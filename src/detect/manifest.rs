@@ -450,5 +450,9 @@ mod tests {
             state_of("esc to cancel\nDone.\n> \n? for shortcuts"),
             AgentState::Idle
         );
+        assert_eq!(
+            state_of("⣷ Running command...\nDone.\n> \n? for shortcuts"),
+            AgentState::Idle
+        );
     }
 }
