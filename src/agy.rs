@@ -9,6 +9,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use crate::agent::SessionId;
+use crate::shell::shell_join;
+use crate::shell::shell_split;
 
 /// `agy`'s data directory: `ANTIGRAVITY_APP_DATA_DIR`, else
 /// `~/.gemini/antigravity-cli`.
@@ -145,16 +147,46 @@ fn open_paths(_pid: i32) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// Flags that select a conversation, replaced on restore by `--resume <id>`.
-const CONVERSATION_FLAGS: [&str; 3] = ["-c", "--continue", "--new-project"];
+const CONVERSATION_FLAGS: [&str; 3] = ["c", "continue", "new-project"];
 
-/// Conversation-selecting flags that take a value.
-const CONVERSATION_VALUE_FLAGS: [&str; 3] = ["-r", "--resume", "--conversation"];
+const CONVERSATION_VALUE_FLAGS: [&str; 8] = [
+    "r",
+    "resume",
+    "conversation",
+    "i",
+    "prompt-interactive",
+    "p",
+    "print",
+    "prompt",
+];
+
+const BOOLEAN_FLAGS: [&str; 5] = [
+    "dangerously-skip-permissions",
+    "disable-slash-commands",
+    "remote-agent",
+    "remote-control",
+    "sandbox",
+];
+
+const KEPT_VALUE_FLAGS: [&str; 12] = [
+    "model",
+    "effort",
+    "mode",
+    "add-dir",
+    "agent",
+    "project",
+    "settings",
+    "log-file",
+    "input-format",
+    "output-format",
+    "json-schema",
+    "print-timeout",
+];
 
 /// Command that brings back an `agy` pane's own conversation.
 ///
 /// The launch flags in `pane_command` are kept, minus any that select a
-/// conversation. A `pane_command` that is not an `agy` invocation (such as
+/// conversation or carry a prompt, and minus positional prompt arguments. A `pane_command` that is not an `agy` invocation (such as
 /// `shell`, when `agy` was typed into a shell) restores plain `agy`.
 ///
 /// - Known id with a conversation file: `--resume` it, keeping the same id.
@@ -168,14 +200,12 @@ pub fn restore_command(data_dir: &Path, session: Option<&SessionId>, pane_comman
             .join(format!("{id}.db"))
             .is_file()
     {
-        argv.push("--resume".to_owned());
-        argv.push(id.to_string());
+        argv.insert(1, "--resume".to_owned());
+        argv.insert(2, id.to_string());
     }
     shell_join(&argv)
 }
 
-/// The `agy` argv in `pane_command` without conversation-selecting flags, or
-/// just `agy` when `pane_command` does not launch `agy` directly.
 fn launch_argv(pane_command: &str) -> Vec<String> {
     let plain = || vec!["agy".to_owned()];
     let Some(words) = shell_split(pane_command) else {
@@ -191,93 +221,54 @@ fn launch_argv(pane_command: &str) -> Vec<String> {
     let mut argv = vec![program.clone()];
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        if CONVERSATION_FLAGS.contains(&arg.as_str()) {
+        if arg == "--" {
+            break;
+        }
+        let Some(name) = flag_name(arg) else {
+            continue;
+        };
+        let has_value = arg.contains('=');
+        if CONVERSATION_FLAGS.contains(&name) {
             continue;
         }
-        if CONVERSATION_VALUE_FLAGS.contains(&flag) {
-            if flag == arg {
+        if CONVERSATION_VALUE_FLAGS.contains(&name) {
+            if !has_value {
                 args.next();
             }
             continue;
         }
+        if is_attached_short_value(arg) {
+            continue;
+        }
         argv.push(arg.clone());
+        if !has_value
+            && !BOOLEAN_FLAGS.contains(&name)
+            && let Some(value) = args.next()
+        {
+            argv.push(value.clone());
+        }
     }
     argv
 }
 
-/// Splits `input` into words with POSIX quoting: single quotes, double quotes
-/// and backslash escapes. `None` on an unterminated quote or trailing
-/// backslash.
-fn shell_split(input: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut chars = input.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-            }
-            '\'' => {
-                in_word = true;
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => word.push(c),
-                    }
-                }
-            }
-            '"' => {
-                in_word = true;
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => match chars.next()? {
-                            c @ ('"' | '\\' | '$' | '`') => word.push(c),
-                            c => {
-                                word.push('\\');
-                                word.push(c);
-                            }
-                        },
-                        c => word.push(c),
-                    }
-                }
-            }
-            '\\' => {
-                in_word = true;
-                word.push(chars.next()?);
-            }
-            c => {
-                in_word = true;
-                word.push(c);
-            }
-        }
-    }
-    if in_word {
-        words.push(word);
-    }
-    Some(words)
+/// The flag name of `arg` without leading dashes or `=value`. `None` for a
+/// positional argument.
+fn flag_name(arg: &str) -> Option<&str> {
+    let name = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+    Some(name.split_once('=').map_or(name, |(name, _)| name))
 }
 
-/// Joins `argv` into one command line that [`shell_split`] and POSIX shells
-/// read back as the same words.
-fn shell_join(argv: &[String]) -> String {
-    argv.iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn shell_quote(arg: &str) -> String {
-    let is_safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
-    if !arg.is_empty() && arg.chars().all(is_safe) {
-        return arg.to_owned();
-    }
-    format!("'{}'", arg.replace('\'', "'\\''"))
+/// `-r<id>`, `-p<text>` or `-i<text>`: a short value flag with its value
+/// attached.
+fn is_attached_short_value(arg: &str) -> bool {
+    let Some(rest) = arg.strip_prefix('-') else {
+        return false;
+    };
+    let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+    !rest.starts_with('-')
+        && rest.len() > 1
+        && ["r", "p", "i"].iter().any(|flag| rest.starts_with(flag))
+        && !KEPT_VALUE_FLAGS.contains(&name)
 }
 
 #[cfg(test)]
@@ -328,7 +319,7 @@ mod tests {
                 A,
                 "agy --model gemini-4-neon-low --dangerously-skip-permissions"
             ),
-            format!("agy --model gemini-4-neon-low --dangerously-skip-permissions --resume {A}")
+            format!("agy --resume {A} --model gemini-4-neon-low --dangerously-skip-permissions")
         );
     }
 
@@ -341,7 +332,7 @@ mod tests {
                 A,
                 &format!("agy -c --resume {stale} --model gemini-4-neon-high")
             ),
-            format!("agy --model gemini-4-neon-high --resume {A}")
+            format!("agy --resume {A} --model gemini-4-neon-high")
         );
         assert_eq!(
             restore_with_db(
@@ -349,7 +340,7 @@ mod tests {
                 A,
                 &format!("agy --conversation={stale} --add-dir '/tmp/my dir'")
             ),
-            format!("agy --add-dir '/tmp/my dir' --resume {A}")
+            format!("agy --resume {A} --add-dir '/tmp/my dir'")
         );
     }
 
@@ -377,23 +368,59 @@ mod tests {
     }
 
     #[test]
-    fn shell_join_round_trips_through_shell_split() {
-        let argv: Vec<String> = [
-            "agy",
-            "--settings",
-            r#"{"a": "it's"}"#,
-            "",
-            "$HOME/x y",
-            "back\\slash",
-        ]
-        .map(str::to_owned)
-        .into();
+    fn restore_drops_prompts_and_terminator_but_keeps_flag_values() {
+        for (command, kept) in [
+            (
+                "agy --model gemini-4-neon-low -- \"fix bug\"",
+                "--model gemini-4-neon-low",
+            ),
+            (
+                "agy --dangerously-skip-permissions \"fix bug\"",
+                "--dangerously-skip-permissions",
+            ),
+            (
+                "agy --effort high \"fix bug\" --sandbox",
+                "--effort high --sandbox",
+            ),
+        ] {
+            assert_eq!(
+                restore_with_db("prompt", A, command),
+                format!("agy --resume {A} {kept}"),
+                "{command}"
+            );
+        }
+    }
 
-        assert_eq!(shell_split(&shell_join(&argv)), Some(argv));
-        assert_eq!(
-            shell_split(r#"a "b \" c" d\ e"#).unwrap(),
-            ["a", "b \" c", "d e"]
-        );
-        assert_eq!(shell_split("'unterminated"), None);
+    #[test]
+    fn restore_strips_prompt_and_conversation_forms() {
+        for command in [
+            "agy -i \"fix bug\"",
+            "agy --prompt-interactive=\"fix bug\"",
+            "agy -p hi",
+            "agy --continue=true",
+            "agy -resume old",
+            "agy -rOLD",
+        ] {
+            assert_eq!(
+                restore_with_db("strip", A, command),
+                format!("agy --resume {A}"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_falls_back_to_plain_agy_for_shell_syntax() {
+        for command in [
+            "agy --model x && echo hi",
+            "agy --add-dir $HOME/p",
+            "FOO=1 agy --model x",
+        ] {
+            assert_eq!(
+                restore_with_db("syntax", A, command),
+                format!("agy --resume {A}"),
+                "{command}"
+            );
+        }
     }
 }
