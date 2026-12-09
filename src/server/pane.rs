@@ -900,6 +900,10 @@ mod tests {
         let replies = terminal.process(b"\x1b[6n");
         assert_eq!(terminal.text().lines().next(), Some("abcdefgh|jkl"));
         assert_eq!(replies, b"\x1b[2;18R");
+
+        let wide = Terminal::new(2, 105);
+        wide.process(&[b'x'; 105]);
+        assert_eq!(wide.process(b"\x1b[Z\x1b[6n"), b"\x1b[1;97R");
     }
 
     #[test]
