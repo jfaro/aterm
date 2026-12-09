@@ -15,6 +15,11 @@ any = [
   { contains = ["allow access to this file?"] },
   { contains = ["allow access to this url?"] },
   { contains = ["allow sandbox bypass for command execution?"] },
+  { contains = ["allow creation of this file?"] },
+  { contains = ["accept this file edit?"] },
+  { contains = ["allow administrator elevation?"] },
+  { contains = ["allow remote debugging?"] },
+  { contains = ["proceed with everything, or leave some items out?"] },
   { contains = ["do you want to proceed?"] },
   { contains = ["yes, accept this change"] },
 ]

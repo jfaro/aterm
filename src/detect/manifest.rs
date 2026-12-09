@@ -425,6 +425,12 @@ mod tests {
             AgentState::Blocked
         );
         assert_eq!(
+            state_of(
+                "Allow creation of this file?\n> 1. Yes, allow creation\n  2. No, deny creation\nesc to cancel"
+            ),
+            AgentState::Blocked
+        );
+        assert_eq!(
             state_of("Dialog (Enter/Esc to cancel)\n> \n? for shortcuts"),
             AgentState::Idle
         );
