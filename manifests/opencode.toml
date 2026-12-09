@@ -1,0 +1,20 @@
+# OpenCode. Verify changes against real screens with `aterm pane read <pane>`.
+id = "opencode"
+
+# Permission and question prompts replace the "esc interrupt" status line.
+[[rules]]
+id = "permission_prompt"
+state = "blocked"
+priority = 300
+region = "bottom(6)"
+any = [
+  { contains = ["allow once", "always allow", "reject"] },
+  { contains = ["enter submit", "esc dismiss"] },
+]
+
+[[rules]]
+id = "interrupt_hint"
+state = "working"
+priority = 100
+region = "bottom(3)"
+contains = ["esc interrupt"]

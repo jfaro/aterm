@@ -26,6 +26,7 @@ const BUILTIN_MANIFESTS: &[&str] = &[
     include_str!("../../manifests/claude.toml"),
     include_str!("../../manifests/codex.toml"),
     include_str!("../../manifests/agy.toml"),
+    include_str!("../../manifests/opencode.toml"),
 ];
 
 /// Every known agent manifest.
@@ -453,6 +454,37 @@ mod tests {
         assert_eq!(
             state_of("⣷ Running command...\nDone.\n> \n? for shortcuts"),
             AgentState::Idle
+        );
+    }
+
+    #[test]
+    fn opencode_states() {
+        let detectors = Detectors::builtin();
+        let state_of = |screen: &str| detect(&detectors, "opencode", "", screen).state;
+
+        assert_eq!(
+            state_of(
+                "  ┃  Build · Claude Sonnet 5 Anduril (Anthropic native)\n  ╹▀▀▀▀▀▀\n  /private/tmp/oc-scratch    11.8K (1%) · $0.01  ctrl+p commands"
+            ),
+            AgentState::Idle
+        );
+        assert_eq!(
+            state_of(
+                "     ⠙ Running command…\n  ┃  Build · Claude Sonnet 5 Anduril (Anthropic native)\n  ╹▀▀▀▀▀▀\n   ⬝⬝■■■■■■ esc interrupt     ↓ 1 shell · $0.00  ctrl+p commands"
+            ),
+            AgentState::Working
+        );
+        assert_eq!(
+            state_of(
+                "  ┃  △ Permission required\n  ┃  $ echo hi\n  ┃\n  ┃   Allow once   Always allow   Reject     ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃       /private/tmp/oc-scratch"
+            ),
+            AgentState::Blocked
+        );
+        assert_eq!(
+            state_of(
+                "  ┃  Questions\n  ┃  1. Red\n  ┃  2. Blue\n  ┃  ↑↓ select  enter submit  esc dismiss\n  ┃       /private/tmp/oc-scratch"
+            ),
+            AgentState::Blocked
         );
     }
 }
