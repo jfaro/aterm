@@ -3,6 +3,7 @@
 mod history;
 mod pane;
 mod state;
+mod sync;
 mod tabs;
 
 use std::collections::HashMap;
@@ -70,6 +71,7 @@ use crate::protocol::unix_millis;
 use crate::session;
 use crate::session::SavedSession;
 use pane::PaneRuntime;
+use pane::PtyWriter;
 use pane::SpawnMode;
 use pane::SpawnSpec;
 use pane::Terminal;
@@ -694,23 +696,25 @@ fn monitor(server: &Server) {
         std::thread::sleep(OUTPUT_TICK);
         tick += 1;
 
-        let terminals: Vec<(PaneId, Arc<Terminal>)> = {
+        let terminals: Vec<(PaneId, Arc<Terminal>, PtyWriter)> = {
             let inner = server.inner.lock().unwrap();
             inner
                 .runtimes
                 .iter()
-                .map(|(id, rt)| (*id, Arc::clone(&rt.terminal)))
+                .map(|(id, rt)| (*id, Arc::clone(&rt.terminal), rt.writer()))
                 .collect()
         };
-        for (id, terminal) in &terminals {
+        for (id, terminal, writer) in &terminals {
+            let replies = terminal.flush_expired();
+            pane::write_replies(writer, &replies);
             let seq = terminal.output_seq();
             if emitted_seq.insert(*id, seq) != Some(seq) {
                 server.emit(events::PANE_OUTPUT_CHANGED, json!({ "pane": id }));
             }
         }
-        emitted_seq.retain(|id, _| terminals.iter().any(|(live, _)| live == id));
-        detected_seq.retain(|id, _| terminals.iter().any(|(live, _)| live == id));
-        session_live_in.retain(|id, _| terminals.iter().any(|(live, _)| live == id));
+        emitted_seq.retain(|id, _| terminals.iter().any(|(live, _, _)| live == id));
+        detected_seq.retain(|id, _| terminals.iter().any(|(live, _, _)| live == id));
+        session_live_in.retain(|id, _| terminals.iter().any(|(live, _, _)| live == id));
 
         if tick.is_multiple_of(DETECT_EVERY) {
             server.reap_exited();
