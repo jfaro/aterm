@@ -24,6 +24,22 @@ any = [
   { contains = ["yes, accept this change"] },
 ]
 
+# A queued message replaces "esc to cancel" while the turn keeps running.
+[[rules]]
+id = "turn_spinner"
+state = "working"
+priority = 200
+region = "bottom(20)"
+regex = ['(?m)^[ \t]*[\x{2800}-\x{28FF}] +\S']
+not = [{ contains = ["? for shortcuts"] }]
+
+[[rules]]
+id = "queued_message_hint"
+state = "working"
+priority = 200
+region = "bottom(4)"
+contains = ["to edit queued messages"]
+
 [[rules]]
 id = "cancel_hint"
 state = "working"
