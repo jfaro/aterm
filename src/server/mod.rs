@@ -444,7 +444,7 @@ impl Server {
     /// Re-detects the agent and status of panes with new output (or all panes
     /// when `force`), emitting an event for each change.
     fn detect(&self, last_seq: &mut HashMap<PaneId, u64>, force: bool) {
-        let candidates: Vec<(PaneId, Arc<Terminal>, Option<i32>)> = {
+        let candidates: Vec<(PaneId, Arc<Terminal>, Option<i32>, bool)> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .runtimes
@@ -453,10 +453,15 @@ impl Server {
                     force || last_seq.get(*id) != Some(&runtime.terminal.output_seq())
                 })
                 .map(|(id, runtime)| {
+                    let has_session = inner
+                        .state
+                        .get(*id)
+                        .is_some_and(|pane| pane.agent_session.is_some());
                     (
                         *id,
                         Arc::clone(&runtime.terminal),
                         runtime.foreground_pgid(),
+                        has_session,
                     )
                 })
                 .collect()
@@ -466,16 +471,22 @@ impl Server {
         }
 
         let groups = process::process_groups();
-        for (id, terminal, pgid) in candidates {
+        for (id, terminal, pgid, has_session) in candidates {
             last_seq.insert(id, terminal.output_seq());
             let group = pgid.and_then(|pgid| groups.get(&pgid));
             let manifest = group.and_then(|group| {
                 self.detectors
                     .identify(group.names.iter().map(String::as_str))
             });
-            let agent_session = group.zip(manifest).and_then(|(group, manifest)| {
-                ResumableAgent::from_manifest_id(&manifest.id)?.live_session(&group.pids)
-            });
+            let agent_session = if force || !has_session {
+                group.zip(manifest).and_then(|(group, manifest)| {
+                    let session = ResumableAgent::from_manifest_id(&manifest.id)?
+                        .live_session(&group.pids)?;
+                    Some((manifest.id.clone(), session))
+                })
+            } else {
+                None
+            };
             let detection = match manifest {
                 Some(manifest) => {
                     let (title, lines) = terminal.detection_snapshot();
@@ -500,8 +511,8 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                if let Some(session) = agent_session {
-                    inner.state.set_agent_session(id, session);
+                if let Some((owner, session)) = agent_session {
+                    inner.state.set_agent_session(id, owner, session);
                 }
                 let renamed = inner
                     .state
@@ -622,9 +633,12 @@ impl Server {
                 rule: None,
                 folder,
                 archived: pane.archived,
-                agent_session: pane.agent_session,
+                agent_session: None,
             };
             inner.state.insert(info);
+            if let (Some(agent), Some(session)) = (pane.agent, pane.agent_session) {
+                inner.state.set_agent_session(id, agent, session);
+            }
             inner.runtimes.insert(id, runtime);
         }
     }

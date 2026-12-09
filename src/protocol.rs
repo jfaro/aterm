@@ -96,21 +96,18 @@ pub struct PaneInfo {
     pub archived: bool,
 
     /// Agent conversation last seen running in the pane, resumed on restore
-    /// so panes sharing a directory each get their own back. Saved files from
-    /// before `agy` support call this `claude_session`.
+    /// so panes sharing a directory each get their own back.
     #[serde(
         default,
         alias = "claude_session",
-        deserialize_with = "agent_session_or_none",
+        deserialize_with = "lenient_session",
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_session: Option<SessionId>,
 }
 
-/// Reads a saved id best-effort: a value that isn't a UUID (e.g. a hand-edited
-/// session file) costs only that pane its resume, falling back to
-/// `--continue`, instead of failing the whole session load.
-fn agent_session_or_none<'de, D: serde::Deserializer<'de>>(
+/// Drops a non-UUID saved id so one corrupt entry does not fail the whole load.
+fn lenient_session<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<SessionId>, D::Error> {
     let Some(raw) = Option::<Value>::deserialize(deserializer)? else {

@@ -53,7 +53,6 @@ fn open_paths(pid: i32) -> Vec<PathBuf> {
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct VnodeFdInfoWithPath {
-    // `struct proc_fileinfo`.
     fi_openflags: u32,
     fi_status: u32,
     fi_offset: i64,
@@ -76,6 +75,8 @@ fn open_paths(pid: i32) -> Vec<PathBuf> {
     use std::mem::size_of;
     use std::os::unix::ffi::OsStrExt;
 
+    const FD_HEADROOM: usize = 8;
+
     // SAFETY: a null buffer of size 0 only asks `proc_pidinfo` for the byte
     // size needed to list the descriptors of `pid`.
     let needed =
@@ -83,8 +84,10 @@ fn open_paths(pid: i32) -> Vec<PathBuf> {
     if needed <= 0 {
         return Vec::new();
     }
-    // Headroom for descriptors opened between the two calls.
-    let capacity = needed as usize / size_of::<libc::proc_fdinfo>() + 8;
+    let capacity = needed as usize / size_of::<libc::proc_fdinfo>() + FD_HEADROOM;
+    let Ok(buf_len) = libc::c_int::try_from(capacity * size_of::<libc::proc_fdinfo>()) else {
+        return Vec::new();
+    };
     let mut fds = vec![
         libc::proc_fdinfo {
             proc_fd: 0,
@@ -92,14 +95,14 @@ fn open_paths(pid: i32) -> Vec<PathBuf> {
         };
         capacity
     ];
-    // SAFETY: `fds` is a writable buffer of exactly the byte size passed.
+    // SAFETY: `fds` is a writable buffer of exactly `buf_len` bytes.
     let written = unsafe {
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDLISTFDS,
             0,
             fds.as_mut_ptr().cast::<c_void>(),
-            (capacity * size_of::<libc::proc_fdinfo>()) as libc::c_int,
+            buf_len,
         )
     };
     if written <= 0 {

@@ -27,6 +27,9 @@ pub struct AppState {
     /// Every live pane, keyed by id.
     panes: BTreeMap<PaneId, PaneInfo>,
 
+    /// Manifest id of the agent that owns each pane's `agent_session`.
+    session_owners: BTreeMap<PaneId, String>,
+
     /// Top-level panes in sidebar order, shown before every folder.
     ungrouped: Vec<PaneId>,
 
@@ -65,6 +68,7 @@ impl AppState {
 
     pub fn remove(&mut self, id: PaneId) -> Option<PaneInfo> {
         let removed = self.panes.remove(&id)?;
+        self.session_owners.remove(&id);
         if let Some(group) = self.group_mut(removed.folder) {
             group.retain(|&other| other != id);
         }
@@ -245,9 +249,26 @@ impl AppState {
 
     /// Keeps the last conversation seen, so a pane whose agent has exited or
     /// whose session record is briefly unreadable still restores it.
-    pub fn set_agent_session(&mut self, id: PaneId, session: SessionId) {
+    pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: SessionId) {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.agent_session = Some(session);
+            self.session_owners.insert(id, agent);
+        }
+    }
+
+    fn clear_session_if_agent_changed(&mut self, id: PaneId, next_agent: Option<&str>) {
+        let Some(next) = next_agent else {
+            return;
+        };
+        if self
+            .session_owners
+            .get(&id)
+            .is_some_and(|owner| owner != next)
+        {
+            self.session_owners.remove(&id);
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.agent_session = None;
+            }
         }
     }
 
@@ -260,6 +281,7 @@ impl AppState {
         detection: Detection,
         now_ms: u64,
     ) -> bool {
+        self.clear_session_if_agent_changed(id, agent.as_deref());
         let Some(pane) = self.panes.get_mut(&id) else {
             return false;
         };
@@ -273,10 +295,6 @@ impl AppState {
             && matches!(pane.status, AgentState::Idle | AgentState::Blocked)
         {
             pane.archived = false;
-        }
-        // A session id only resumes in the agent that wrote it.
-        if pane.agent.is_some() && agent.is_some() && pane.agent != agent {
-            pane.agent_session = None;
         }
         pane.agent = agent;
         pane.status = detection.state;
@@ -359,13 +377,16 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_session(1, session.clone());
+        state.set_agent_session(1, "claude".into(), session.clone());
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
-        assert_eq!(state.get(1).unwrap().agent_session, Some(session));
+        assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
 
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 2);
-        state.apply_detection(1, Some("agy".into()), detection(AgentState::Idle), 3);
+        assert_eq!(state.get(1).unwrap().agent_session, Some(session));
+
+        state.apply_detection(1, None, detection(AgentState::Unknown), 3);
+        state.apply_detection(1, Some("agy".into()), detection(AgentState::Idle), 4);
         assert_eq!(state.get(1).unwrap().agent_session, None);
     }
 
