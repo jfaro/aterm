@@ -8,16 +8,7 @@ use std::path::PathBuf;
 /// find the same socket and plugin registry.
 pub fn socket_path() -> PathBuf {
     match std::env::var_os("ATERM_SOCKET") {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if path.is_relative()
-                && let Ok(cwd) = std::env::current_dir()
-            {
-                cwd.join(path)
-            } else {
-                path
-            }
-        }
+        Some(path) => resolve_path(PathBuf::from(path)),
         None => default_runtime_dir().join("aterm.sock"),
     }
 }
@@ -36,11 +27,23 @@ pub fn opencode_registry_dir() -> PathBuf {
 
 /// Path to the saved session (panes, folders), restored on server startup.
 /// Unlike the socket, this must survive a reboot, so it lives outside `/tmp`.
-/// `ATERM_SESSION_FILE` overrides the default, mainly for tests.
+/// `ATERM_SESSION_FILE` overrides the default, mainly for tests. Relative
+/// overrides are resolved against the current directory so an auto-spawned
+/// daemon (whose cwd is `/`) opens the same file.
 pub fn session_path() -> PathBuf {
     match std::env::var_os("ATERM_SESSION_FILE") {
-        Some(path) => PathBuf::from(path),
+        Some(path) => resolve_path(PathBuf::from(path)),
         None => default_state_dir().join("session.json"),
+    }
+}
+
+fn resolve_path(path: PathBuf) -> PathBuf {
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        cwd.join(path)
+    } else {
+        path
     }
 }
 

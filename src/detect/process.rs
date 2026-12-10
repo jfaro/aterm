@@ -34,9 +34,10 @@ pub fn process_groups() -> HashMap<i32, ProcessGroup> {
         _ => Vec::new(),
     };
 
-    parse_ps(
+    parse_ps_with_argv(
         &String::from_utf8_lossy(&comm_out),
         &String::from_utf8_lossy(&args_out),
+        proc_cmdline_args,
     )
 }
 
@@ -44,7 +45,11 @@ pub fn process_groups() -> HashMap<i32, ProcessGroup> {
 ///
 /// Stopped (`T`) and zombie (`Z`) processes are skipped so a suspended agent
 /// cannot shadow a live one in the same process group.
-fn parse_ps(comm_output: &str, args_output: &str) -> HashMap<i32, ProcessGroup> {
+fn parse_ps_with_argv(
+    comm_output: &str,
+    args_output: &str,
+    argv_for_pid: impl Fn(i32) -> Option<Vec<String>>,
+) -> HashMap<i32, ProcessGroup> {
     let mut args_by_pid: HashMap<i32, &str> = HashMap::new();
     for line in args_output.lines() {
         let trimmed = line.trim_start();
@@ -86,7 +91,7 @@ fn parse_ps(comm_output: &str, args_output: &str) -> HashMap<i32, ProcessGroup> 
 
         let base = executable_basename(comm);
         let tail_owned: Vec<String>;
-        let tail_tokens: Vec<&str> = match proc_cmdline_args(pid) {
+        let tail_tokens: Vec<&str> = match argv_for_pid(pid) {
             Some(argv) => {
                 tail_owned = argv;
                 tail_owned.iter().map(String::as_str).collect()
@@ -105,13 +110,44 @@ fn parse_ps(comm_output: &str, args_output: &str) -> HashMap<i32, ProcessGroup> 
 
         group.names.push(comm.to_owned());
         if INTERPRETERS.contains(&base)
-            && let Some(script) = tail_tokens.first()
+            && let Some((script, rest)) = interpreter_target(base, &tail_tokens)
         {
-            group.names.push((*script).to_owned());
+            if executable_basename(script) == "opencode"
+                && opencode::is_subcommand_after_global_flags(rest)
+            {
+                continue;
+            }
+            group.names.push(script.to_owned());
         }
     }
 
     groups
+}
+
+/// First target program and remaining arguments after an interpreter (skipping
+/// `env` options and `VAR=val` assignments).
+fn interpreter_target<'a>(base: &str, tokens: &'a [&'a str]) -> Option<(&'a str, &'a [&'a str])> {
+    if base == "env" {
+        let mut i = 0;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if tok == "--" {
+                i += 1;
+                break;
+            }
+            if matches!(tok, "-u" | "-C" | "-S") {
+                i += 2;
+                continue;
+            }
+            if tok.starts_with('-') || tok.contains('=') {
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        return tokens.get(i).map(|&target| (target, &tokens[i + 1..]));
+    }
+    tokens.split_first().map(|(&first, rest)| (first, rest))
 }
 
 /// On Linux, `/proc/<pid>/cmdline` gives NUL-separated argv, avoiding any
@@ -119,17 +155,27 @@ fn parse_ps(comm_output: &str, args_output: &str) -> HashMap<i32, ProcessGroup> 
 #[cfg(target_os = "linux")]
 fn proc_cmdline_args(pid: i32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let mut parts = raw
-        .split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned());
-    parts.next()?;
-    Some(parts.collect())
+    parse_cmdline_bytes(&raw)
 }
 
 #[cfg(not(target_os = "linux"))]
 fn proc_cmdline_args(_pid: i32) -> Option<Vec<String>> {
     None
+}
+
+/// Splits NUL-terminated `/proc/<pid>/cmdline` bytes into argv[1..], preserving
+/// interior empty `""` arguments.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_cmdline_bytes(raw: &[u8]) -> Option<Vec<String>> {
+    let trimmed = raw.strip_suffix(b"\0").unwrap_or(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed
+        .split(|&b| b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned());
+    parts.next()?;
+    Some(parts.collect())
 }
 
 fn executable_basename(comm: &str) -> &str {
@@ -149,26 +195,28 @@ fn tail_after_executable<'a>(comm: &str, full_args: &'a str) -> &'a str {
         return rest.trim_start();
     }
     // When `comm` is a basename and `args` begins with a path containing spaces
-    // (such as `/opt/With Spaces/opencode serve`), take the last `/{base}`
-    // before any flag token so directories ending in `/{base} ` do not misfire.
+    // (such as `/opt/With Spaces/opencode serve`), find `/{base}` followed by
+    // whitespace or end. Keep advancing only if the next token is a relative
+    // path continuation containing `/{base}` (e.g. `/opt/opencode dev/opencode`).
     if clean_args.starts_with('/') || clean_args.starts_with("./") || clean_args.starts_with("../")
     {
         let base = executable_basename(comm);
         let needle = format!("/{base}");
-        let search_end = clean_args.find(" -").unwrap_or(clean_args.len());
-        let prefix = &clean_args[..search_end];
-        let mut last_match = None;
         let mut offset = 0;
-        while let Some(pos) = prefix[offset..].find(&needle) {
+        while let Some(pos) = clean_args[offset..].find(&needle) {
             let after = offset + pos + needle.len();
             let rest = &clean_args[after..];
             if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                last_match = Some(rest.trim_start());
+                let tail = rest.trim_start();
+                let next_tok = tail.split_whitespace().next().unwrap_or("");
+                let continues_path = !next_tok.starts_with('/')
+                    && !next_tok.starts_with('-')
+                    && next_tok.ends_with(&needle);
+                if !continues_path {
+                    return tail;
+                }
             }
             offset = after;
-        }
-        if let Some(tail) = last_match {
-            return tail;
         }
     }
     clean_args
@@ -178,7 +226,12 @@ fn tail_after_executable<'a>(comm: &str, full_args: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ps;
+    use super::parse_cmdline_bytes;
+    use super::parse_ps_with_argv;
+
+    fn parse_ps(comm: &str, args: &str) -> std::collections::HashMap<i32, super::ProcessGroup> {
+        parse_ps_with_argv(comm, args, |_| None)
+    }
 
     #[test]
     fn groups_programs_by_pgid() {
@@ -209,6 +262,11 @@ mod tests {
             "  80 801 S+   bash\n",
             "  90 901 S+   opencode\n",
             " 100 1001 S+  /Users/me/Application Support/dx/opencode\n",
+            " 110 1101 S+  node\n",
+            " 120 1201 S+  opencode\n",
+            " 130 1301 S+  opencode\n",
+            " 140 1401 S+  node\n",
+            " 150 1501 S+  env\n",
         );
         let args = concat!(
             "  101 /Users/me/My App Dir/opencode -s old\n",
@@ -222,6 +280,11 @@ mod tests {
             "  801 -bash /opt/bin/codex /bin/bash\n",
             "  901 oc --prompt /tmp/opencode serve\n",
             " 1001 /Users/me/Application Support/dx/opencode --print-logs serve --port 49503\n",
+            " 1101 /usr/local/bin/node /opt/bin/codex /work/node\n",
+            " 1201 /usr/local/bin/opencode run /Users/me/opencode\n",
+            " 1301 /opt/My - App/opencode serve --port 49500\n",
+            " 1401 node /opt/bin/opencode serve --port 49500\n",
+            " 1501 env FOO=1 opencode run hi\n",
         );
         let groups = parse_ps(comm, args);
         assert_eq!(groups[&10].pids, vec![102]);
@@ -238,5 +301,26 @@ mod tests {
         assert_eq!(groups[&80].names, vec!["bash", "/opt/bin/codex"]);
         assert_eq!(groups[&90].names, vec!["opencode"]);
         assert!(groups[&100].names.is_empty());
+        assert_eq!(groups[&110].names, vec!["node", "/opt/bin/codex"]);
+        assert!(groups[&120].names.is_empty());
+        assert!(groups[&130].names.is_empty());
+        assert_eq!(groups[&140].names, vec!["node"]);
+        assert_eq!(groups[&150].names, vec!["env"]);
+    }
+
+    #[test]
+    fn parse_cmdline_bytes_preserves_interior_empty_arguments() {
+        assert_eq!(
+            parse_cmdline_bytes(b"opencode\0--log-level\0\0serve\0"),
+            Some(vec![
+                "--log-level".to_owned(),
+                String::new(),
+                "serve".to_owned()
+            ])
+        );
+        assert_eq!(
+            parse_cmdline_bytes(b"node\0\0/opt/bin/codex\0"),
+            Some(vec![String::new(), "/opt/bin/codex".to_owned()])
+        );
     }
 }

@@ -557,9 +557,7 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                let resume_changed = if let Some(owner) = agent.clone()
-                    && (obs.session != LiveSession::Unknown || obs.args.is_some())
-                {
+                let resume_changed = if let Some(owner) = agent.clone() {
                     inner
                         .state
                         .set_agent_resume(id, owner, obs.session, obs.args)
@@ -653,6 +651,7 @@ impl Server {
                     pane.agent_session.as_ref(),
                     &pane.command,
                     pane.agent_args.as_deref(),
+                    &cwd,
                 )
             });
 

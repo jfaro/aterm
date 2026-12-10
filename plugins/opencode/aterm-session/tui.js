@@ -6,9 +6,24 @@ import { isAbsolute, join } from "node:path"
 
 const POLL_MS = 500
 const DEFAULT_TITLE = /^(New|Child) session - \d{4}-\d{2}-\d{2}T/
-const CONVERSATION_FLAGS = new Set(["c", "continue"])
+const CONVERSATION_FLAGS = new Set(["c", "continue", "no-continue"])
 const CONVERSATION_VALUE_FLAGS = new Set(["s", "session", "p", "prompt"])
+const KEPT_BOOL_FLAGS = new Set([
+  "standalone",
+  "no-standalone",
+  "auto",
+  "no-auto",
+  "print-logs",
+  "no-print-logs",
+  "wizard",
+  "no-wizard",
+  "yolo",
+  "no-yolo",
+  "dangerously-skip-permissions",
+  "no-dangerously-skip-permissions",
+])
 const KEPT_VALUE_FLAGS = new Set(["server", "log-level", "completions"])
+const BOOL_VALUES = new Set(["true", "false", "yes", "no", "on", "off", "1", "0", "y", "n"])
 const STATUS_EVENTS = [
   "session.renamed",
   "session.execution.started",
@@ -22,10 +37,13 @@ const STATUS_EVENTS = [
   "form.cancelled",
 ]
 
+function isBoolValue(token) {
+  return typeof token === "string" && BOOL_VALUES.has(token.toLowerCase())
+}
+
 function stripUrlCredentials(url) {
   const schemeEnd = url.indexOf("://")
-  if (schemeEnd === -1) return url
-  const authorityStart = schemeEnd + 3
+  const authorityStart = schemeEnd === -1 ? 0 : schemeEnd + 3
   const rest = url.slice(authorityStart)
   const delim = rest.search(/[/?#]/)
   const authority = delim === -1 ? rest : rest.slice(0, delim)
@@ -44,7 +62,10 @@ function sanitizeLaunchArgs(argv) {
       const eq = raw.indexOf("=")
       const name = eq === -1 ? raw : raw.slice(0, eq)
       const hasValue = eq !== -1
-      if (CONVERSATION_FLAGS.has(name)) continue
+      if (CONVERSATION_FLAGS.has(name)) {
+        if (!hasValue && isBoolValue(argv[i + 1])) i++
+        continue
+      }
       if (CONVERSATION_VALUE_FLAGS.has(name)) {
         if (!hasValue && i + 1 < argv.length) i++
         continue
@@ -55,7 +76,9 @@ function sanitizeLaunchArgs(argv) {
         continue
       }
       out.push(arg)
-      if (!hasValue && KEPT_VALUE_FLAGS.has(name) && i + 1 < argv.length) {
+      if (!hasValue && KEPT_BOOL_FLAGS.has(name) && isBoolValue(argv[i + 1])) {
+        out.push(argv[++i])
+      } else if (!hasValue && KEPT_VALUE_FLAGS.has(name) && i + 1 < argv.length) {
         const value = argv[++i]
         out.push(name === "server" ? stripUrlCredentials(value) : value)
       }
@@ -63,26 +86,30 @@ function sanitizeLaunchArgs(argv) {
     }
     if (arg.startsWith("-") && arg.length > 1) {
       const eq = arg.indexOf("=")
-      if (eq !== -1) {
-        const name = arg.slice(1, eq)
-        if (CONVERSATION_FLAGS.has(name) || CONVERSATION_VALUE_FLAGS.has(name)) continue
-        out.push(arg)
-        continue
-      }
-      // Handle single and bundled short flags such as `-c`, `-p`, `-cp`, `-cs`.
+      const letters = eq === -1 ? arg.slice(1) : arg.slice(1, eq)
+      const eqTail = eq === -1 ? "" : arg.slice(eq)
+      // Handle single and bundled short flags such as `-c`, `-p`, `-cp`, `-cp=val`, `-cs=val`.
       let kept = ""
       let consumedNext = false
-      for (let j = 1; j < arg.length; j++) {
-        const ch = arg[j]
-        if (CONVERSATION_FLAGS.has(ch)) continue
+      let droppedEq = false
+      for (let j = 0; j < letters.length; j++) {
+        const ch = letters[j]
+        const isLast = j === letters.length - 1
+        if (CONVERSATION_FLAGS.has(ch)) {
+          if (isLast) {
+            if (eq !== -1) droppedEq = true
+            else if (isBoolValue(argv[i + 1])) consumedNext = true
+          }
+          continue
+        }
         if (CONVERSATION_VALUE_FLAGS.has(ch)) {
-          // Remaining chars in this token are an attached value; otherwise next argv is the value.
-          if (j === arg.length - 1 && i + 1 < argv.length) consumedNext = true
+          if (eq !== -1) droppedEq = true
+          else if (isLast && i + 1 < argv.length) consumedNext = true
           break
         }
         kept += ch
       }
-      if (kept.length > 0) out.push(`-${kept}`)
+      if (kept.length > 0) out.push(`-${kept}${droppedEq ? "" : eqTail}`)
       if (consumedNext) i++
       continue
     }
@@ -96,8 +123,8 @@ function sanitizeLaunchArgs(argv) {
 function sessionStatus(api, sessionId) {
   if (!sessionId) return "idle"
   const rootId = api.data.session.root?.(sessionId) ?? sessionId
-  const family = api.data.session.family?.(rootId) ?? [sessionId]
-  const ids = family.includes(sessionId) ? family : [sessionId, ...family]
+  const family = api.data.session.family?.(rootId) ?? []
+  const ids = [...new Set([sessionId, rootId, ...family])]
   for (const id of ids) {
     const perms = api.data.session.permission?.list(id) ?? []
     const forms = api.data.session.form?.list(id) ?? []

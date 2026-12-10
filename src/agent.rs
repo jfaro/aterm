@@ -1,6 +1,7 @@
 //! Agents whose conversations aterm can resume after a server restart.
 
 use std::fmt;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -185,11 +186,14 @@ impl ResumableAgent {
         session: Option<&SessionId>,
         pane_command: &str,
         launch_args: Option<&[String]>,
+        pane_cwd: &Path,
     ) -> String {
         match self {
             Self::Claude => claude::restore_command(&claude::config_dir(), session),
             Self::Agy => agy::restore_command(&agy::data_dir(), session, pane_command),
-            Self::OpenCode => opencode::restore_command(session, pane_command, launch_args),
+            Self::OpenCode => {
+                opencode::restore_command(session, pane_command, launch_args, pane_cwd)
+            }
         }
     }
 }

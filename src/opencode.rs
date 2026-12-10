@@ -58,7 +58,7 @@ pub fn observe(registry: &Path, pids: &[i32]) -> Option<Observation> {
         LiveSession::Active(_) => entry.title,
         LiveSession::None | LiveSession::Unknown => None,
     };
-    let args = entry.args.map(|args| sanitize_flags(&args, true));
+    let args = entry.args.map(|args| sanitize_flags(&args, None));
     let status = match entry.status.as_deref() {
         Some("working") => Some(AgentState::Working),
         Some("blocked") => Some(AgentState::Blocked),
@@ -109,13 +109,32 @@ pub fn prune_stale_entries(registry: &Path) {
     }
 }
 
-const CONVERSATION_FLAGS: [&str; 2] = ["c", "continue"];
+const CONVERSATION_FLAGS: [&str; 3] = ["c", "continue", "no-continue"];
 
 const CONVERSATION_VALUE_FLAGS: [&str; 4] = ["s", "session", "p", "prompt"];
 
+const KEPT_BOOL_FLAGS: [&str; 12] = [
+    "standalone",
+    "no-standalone",
+    "auto",
+    "no-auto",
+    "print-logs",
+    "no-print-logs",
+    "wizard",
+    "no-wizard",
+    "yolo",
+    "no-yolo",
+    "dangerously-skip-permissions",
+    "no-dangerously-skip-permissions",
+];
+
 const KEPT_VALUE_FLAGS: [&str; 3] = ["server", "log-level", "completions"];
 
-const SUBCOMMANDS: [&str; 19] = [
+const BOOL_VALUES: [&str; 10] = [
+    "true", "false", "yes", "no", "on", "off", "1", "0", "y", "n",
+];
+
+const SUBCOMMANDS: [&str; 20] = [
     "upgrade",
     "update",
     "uninstall",
@@ -123,6 +142,7 @@ const SUBCOMMANDS: [&str; 19] = [
     "api",
     "debug",
     "auth",
+    "login",
     "mcp",
     "plugin",
     "models",
@@ -137,18 +157,20 @@ const SUBCOMMANDS: [&str; 19] = [
     "serve",
 ];
 
-const GLOBAL_BOOL_FLAGS: [&str; 2] = ["print-logs", "wizard"];
-
-const GLOBAL_VALUE_FLAGS: [&str; 2] = ["log-level", "completions"];
+fn is_bool_value(token: &str) -> bool {
+    BOOL_VALUES
+        .iter()
+        .any(|value| token.eq_ignore_ascii_case(value))
+}
 
 /// Whether `tokens` (the arguments after the `opencode` executable) invoke a
 /// non-TUI subcommand such as `serve` or `run`.
 ///
-/// Only known non-prompt global flags are skipped before checking
-/// `SUBCOMMANDS`, because `ps` flattens argv on whitespace and scanning past
+/// Only known non-prompt flags are skipped before checking `SUBCOMMANDS`,
+/// because `ps` flattens argv on whitespace and scanning past
 /// `--prompt "please run tests"` would misread prompt words as subcommands.
 pub fn is_subcommand_after_global_flags(tokens: &[&str]) -> bool {
-    let mut iter = tokens.iter().copied();
+    let mut iter = tokens.iter().copied().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--" {
             return false;
@@ -156,11 +178,15 @@ pub fn is_subcommand_after_global_flags(tokens: &[&str]) -> bool {
         let Some(name) = flag_name(arg) else {
             return SUBCOMMANDS.contains(&arg);
         };
-        if GLOBAL_BOOL_FLAGS.contains(&name) {
+        let has_value = arg.contains('=');
+        if KEPT_BOOL_FLAGS.contains(&name) {
+            if !has_value && iter.peek().is_some_and(|next| is_bool_value(next)) {
+                iter.next();
+            }
             continue;
         }
-        if GLOBAL_VALUE_FLAGS.contains(&name) {
-            if !arg.contains('=') {
+        if KEPT_VALUE_FLAGS.contains(&name) {
+            if !has_value {
                 iter.next();
             }
             continue;
@@ -185,11 +211,12 @@ pub fn restore_command(
     session: Option<&SessionId>,
     pane_command: &str,
     launch_args: Option<&[String]>,
+    pane_cwd: &Path,
 ) -> String {
     let program = opencode_program(pane_command);
     let mut argv = match launch_args {
-        Some(args) => launch_flags(&program, args, true),
-        None => launch_argv(pane_command),
+        Some(args) => launch_flags(&program, args, None),
+        None => launch_argv(pane_command, pane_cwd),
     };
     if let Some(id) = session {
         argv.insert(1, "-s".to_owned());
@@ -213,7 +240,7 @@ fn opencode_program(pane_command: &str) -> String {
     "opencode".to_owned()
 }
 
-fn launch_argv(pane_command: &str) -> Vec<String> {
+fn launch_argv(pane_command: &str, pane_cwd: &Path) -> Vec<String> {
     let plain = || vec!["opencode".to_owned()];
     let Some(words) = shell_split(pane_command) else {
         return plain();
@@ -225,23 +252,29 @@ fn launch_argv(pane_command: &str) -> Vec<String> {
         return plain();
     }
     let program = opencode_program(pane_command);
-    // Without plugin `launch_args`, `pane.cwd` already reflects OpenCode's live
-    // cwd, so replaying a relative positional directory would double it.
-    launch_flags(&program, args, false)
+    // Without plugin `launch_args`, keep a relative positional directory only
+    // when it still exists under `pane_cwd` (e.g. `fish -c` keeps the launch
+    // cwd, whereas `bash`/`zsh` exec into OpenCode and `pane_cwd` already
+    // points inside the subdirectory).
+    launch_flags(&program, args, Some(pane_cwd))
 }
 
 /// `program` with the launch flags among `args` that survive a restore.
-fn launch_flags(program: &str, args: &[String], keep_relative_dirs: bool) -> Vec<String> {
+fn launch_flags(
+    program: &str,
+    args: &[String],
+    check_relative_under: Option<&Path>,
+) -> Vec<String> {
     let mut argv = vec![program.to_owned()];
-    argv.extend(sanitize_flags(args, keep_relative_dirs));
+    argv.extend(sanitize_flags(args, check_relative_under));
     argv
 }
 
 /// Strips session/prompt flags (including bundled short flags such as `-cp`
-/// and `-cs`), subcommands, and URL credentials from `args`.
-fn sanitize_flags(args: &[String], keep_relative_dirs: bool) -> Vec<String> {
+/// and `-cs=val`), subcommands, and URL credentials from `args`.
+fn sanitize_flags(args: &[String], check_relative_under: Option<&Path>) -> Vec<String> {
     let mut kept = Vec::new();
-    let mut iter = args.iter();
+    let mut iter = args.iter().peekable();
     while let Some(arg) = iter.next() {
         if arg == "--" {
             break;
@@ -252,6 +285,9 @@ fn sanitize_flags(args: &[String], keep_relative_dirs: bool) -> Vec<String> {
                 None => (rest, false),
             };
             if CONVERSATION_FLAGS.contains(&name) {
+                if !has_value && iter.peek().is_some_and(|next| is_bool_value(next)) {
+                    iter.next();
+                }
                 continue;
             }
             if CONVERSATION_VALUE_FLAGS.contains(&name) {
@@ -267,7 +303,11 @@ fn sanitize_flags(args: &[String], keep_relative_dirs: bool) -> Vec<String> {
                 continue;
             }
             kept.push(arg.clone());
-            if !has_value
+            if !has_value && KEPT_BOOL_FLAGS.contains(&name) {
+                if let Some(value) = iter.next_if(|next| is_bool_value(next)) {
+                    kept.push(value.clone());
+                }
+            } else if !has_value
                 && KEPT_VALUE_FLAGS.contains(&name)
                 && let Some(value) = iter.next()
             {
@@ -280,25 +320,33 @@ fn sanitize_flags(args: &[String], keep_relative_dirs: bool) -> Vec<String> {
             continue;
         }
         if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
-            if let Some((name, _)) = short.split_once('=') {
-                if CONVERSATION_FLAGS.contains(&name) || CONVERSATION_VALUE_FLAGS.contains(&name) {
-                    continue;
-                }
-                kept.push(arg.clone());
-                continue;
-            }
-            // Handle single and bundled short flags such as `-c`, `-p`, `-cp`, `-cs`.
+            let (letters, eq_tail) = match short.split_once('=') {
+                Some((letters, val)) => (letters, Some(val)),
+                None => (short, None),
+            };
+            // Handle single and bundled short flags such as `-c`, `-p`, `-cp`, `-cp=val`, `-cs=val`.
             let mut remaining = String::new();
             let mut consume_next = false;
-            let mut chars = short.chars().peekable();
+            let mut dropped_eq = false;
+            let mut chars = letters.chars().peekable();
             while let Some(ch) = chars.next() {
+                let is_last = chars.peek().is_none();
                 let mut buf = [0u8; 4];
                 let name: &str = ch.encode_utf8(&mut buf);
                 if CONVERSATION_FLAGS.contains(&name) {
+                    if is_last {
+                        if eq_tail.is_some() {
+                            dropped_eq = true;
+                        } else if iter.peek().is_some_and(|next| is_bool_value(next)) {
+                            consume_next = true;
+                        }
+                    }
                     continue;
                 }
                 if CONVERSATION_VALUE_FLAGS.contains(&name) {
-                    if chars.peek().is_none() {
+                    if eq_tail.is_some() {
+                        dropped_eq = true;
+                    } else if is_last {
                         consume_next = true;
                     }
                     break;
@@ -306,7 +354,11 @@ fn sanitize_flags(args: &[String], keep_relative_dirs: bool) -> Vec<String> {
                 remaining.push(ch);
             }
             if !remaining.is_empty() {
-                kept.push(format!("-{remaining}"));
+                if let Some(val) = eq_tail.filter(|_| !dropped_eq) {
+                    kept.push(format!("-{remaining}={val}"));
+                } else {
+                    kept.push(format!("-{remaining}"));
+                }
             }
             if consume_next {
                 iter.next();
@@ -316,19 +368,21 @@ fn sanitize_flags(args: &[String], keep_relative_dirs: bool) -> Vec<String> {
         if SUBCOMMANDS.contains(&arg.as_str()) {
             return Vec::new();
         }
-        if keep_relative_dirs || Path::new(arg).is_absolute() {
+        let keep_dir = match check_relative_under {
+            None => true,
+            Some(cwd) => Path::new(arg).is_absolute() || cwd.join(arg).is_dir(),
+        };
+        if keep_dir {
             kept.push(arg.clone());
         }
     }
     kept
 }
 
-/// Removes `user:pass@` from a URL authority so credentials are never saved.
+/// Removes `user:pass@` from a URL authority (schemed or schemeless) so
+/// credentials are never saved.
 fn strip_url_credentials(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_owned();
-    };
-    let authority_start = scheme_end + 3;
+    let authority_start = url.find("://").map_or(0, |i| i + 3);
     let rest = &url[authority_start..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
@@ -430,7 +484,7 @@ mod tests {
             "sanitize",
             &[(
                 10,
-                r#"{"sessionId":null,"args":["--auto","-p","secret","-cp","bundled","--server","http://user:pw@127.0.0.1:49374?user=a@b","--server=http://127.0.0.1:49374#a@b"]}"#,
+                r#"{"sessionId":null,"args":["--auto","false","-p","secret","-cp=bundled","-cs=ses_old","--continue","true","--server","http://user:pw@127.0.0.1:49374?user=a@b","--server=user:pw@127.0.0.1:49374#a@b"]}"#,
             )],
         );
 
@@ -439,9 +493,10 @@ mod tests {
             obs.args,
             Some(vec![
                 "--auto".to_owned(),
+                "false".to_owned(),
                 "--server".to_owned(),
                 "http://127.0.0.1:49374?user=a@b".to_owned(),
-                "--server=http://127.0.0.1:49374#a@b".to_owned(),
+                "--server=127.0.0.1:49374#a@b".to_owned(),
             ])
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -450,30 +505,56 @@ mod tests {
     #[test]
     fn restore_keeps_absolute_binary_path_and_falls_back_for_relative_path() {
         let args = ["--auto"].map(str::to_owned);
+        let cwd = Path::new("/nonexistent");
         assert_eq!(
-            restore_command(Some(&id(A)), "/opt/oc-dev/bin/opencode --auto", Some(&args)),
+            restore_command(
+                Some(&id(A)),
+                "/opt/oc-dev/bin/opencode --auto",
+                Some(&args),
+                cwd
+            ),
             format!("/opt/oc-dev/bin/opencode -s {A} --auto")
         );
         assert_eq!(
-            restore_command(Some(&id(A)), "./tools/opencode sub", Some(&args)),
+            restore_command(Some(&id(A)), "./tools/opencode sub", Some(&args), cwd),
             format!("opencode -s {A} --auto")
         );
     }
 
     #[test]
-    fn restore_strips_bundled_short_flags_and_relative_dirs_without_plugin() {
+    fn restore_strips_bundled_short_flags_and_handles_relative_dirs_by_cwd() {
+        let missing_cwd = Path::new("/nonexistent");
         assert_eq!(
-            restore_command(Some(&id(A)), "opencode -cp 'delete prod' --auto", None),
+            restore_command(
+                Some(&id(A)),
+                "opencode -cp 'delete prod' --auto false",
+                None,
+                missing_cwd
+            ),
+            format!("opencode -s {A} --auto false")
+        );
+        assert_eq!(
+            restore_command(
+                Some(&id(A)),
+                "opencode '-cp=delete prod' -cs=ses_old --auto",
+                None,
+                missing_cwd
+            ),
             format!("opencode -s {A} --auto")
         );
         assert_eq!(
-            restore_command(Some(&id(A)), "opencode -cs ses_old --auto", None),
+            restore_command(Some(&id(A)), "opencode sub --auto", None, missing_cwd),
             format!("opencode -s {A} --auto")
         );
+
+        // Under fish (which keeps launch cwd), `sub` still exists under pane_cwd and is kept.
+        let base = std::env::temp_dir().join(format!("aterm-fish-sub-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
         assert_eq!(
-            restore_command(Some(&id(A)), "opencode sub --auto", None),
-            format!("opencode -s {A} --auto")
+            restore_command(Some(&id(A)), "opencode sub --auto", None, &base),
+            format!("opencode -s {A} sub --auto")
         );
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -483,16 +564,23 @@ mod tests {
         ]));
         assert!(is_subcommand_after_global_flags(&[
             "--print-logs",
+            "false",
             "serve",
             "--port",
             "49501"
         ]));
         assert!(is_subcommand_after_global_flags(&[
-            "--log-level",
-            "debug",
+            "--standalone",
             "run",
             "hello"
         ]));
+        assert!(is_subcommand_after_global_flags(&[
+            "--server",
+            "http://127.0.0.1:4096",
+            "run",
+            "hello"
+        ]));
+        assert!(is_subcommand_after_global_flags(&["login"]));
         assert!(!is_subcommand_after_global_flags(&[
             "--prompt", "please", "run", "tests"
         ]));
@@ -527,11 +615,13 @@ mod tests {
 
     #[test]
     fn restore_keeps_launch_flags_and_resumes_own_session() {
+        let cwd = Path::new("/nonexistent");
         assert_eq!(
             restore_command(
                 Some(&id(A)),
                 "opencode --standalone --auto --server http://h:1",
-                None
+                None,
+                cwd
             ),
             format!("opencode -s {A} --standalone --auto --server http://h:1")
         );
@@ -540,19 +630,21 @@ mod tests {
     #[test]
     fn restore_prefers_the_flags_the_tui_reported_over_the_pane_command() {
         let args = ["--standalone", "-c", "--model=x", "/work/my repo"].map(str::to_owned);
+        let cwd = Path::new("/nonexistent");
 
         assert_eq!(
-            restore_command(Some(&id(A)), "shell", Some(&args)),
+            restore_command(Some(&id(A)), "shell", Some(&args), cwd),
             format!("opencode -s {A} --standalone --model=x '/work/my repo'")
         );
         assert_eq!(
-            restore_command(Some(&id(A)), "opencode --auto", Some(&[])),
+            restore_command(Some(&id(A)), "opencode --auto", Some(&[]), cwd),
             format!("opencode -s {A}")
         );
     }
 
     #[test]
     fn restore_replaces_session_and_prompt_flags() {
+        let cwd = Path::new("/nonexistent");
         for command in [
             "opencode -c --auto",
             "opencode --continue --auto",
@@ -562,7 +654,7 @@ mod tests {
             "opencode -p hi --auto",
         ] {
             assert_eq!(
-                restore_command(Some(&id(A)), command, None),
+                restore_command(Some(&id(A)), command, None, cwd),
                 format!("opencode -s {A} --auto"),
                 "{command}"
             );
@@ -571,15 +663,17 @@ mod tests {
 
     #[test]
     fn restore_without_a_session_never_continues() {
+        let cwd = Path::new("/nonexistent");
         assert_eq!(
-            restore_command(None, "opencode -c --auto", None),
+            restore_command(None, "opencode -c --auto", None, cwd),
             "opencode --auto"
         );
-        assert_eq!(restore_command(None, "shell", None), "opencode");
+        assert_eq!(restore_command(None, "shell", None, cwd), "opencode");
     }
 
     #[test]
     fn restore_from_shell_or_subcommand_launches_plain_opencode() {
+        let cwd = Path::new("/nonexistent");
         for command in [
             "shell",
             "opencode run 'fix bug'",
@@ -588,7 +682,7 @@ mod tests {
             "FOO=1 opencode",
         ] {
             assert_eq!(
-                restore_command(Some(&id(A)), command, None),
+                restore_command(Some(&id(A)), command, None, cwd),
                 format!("opencode -s {A}"),
                 "{command}"
             );
@@ -597,8 +691,9 @@ mod tests {
 
     #[test]
     fn restore_keeps_the_start_directory() {
+        let cwd = Path::new("/nonexistent");
         assert_eq!(
-            restore_command(Some(&id(A)), "opencode '/work/my repo' --auto", None),
+            restore_command(Some(&id(A)), "opencode '/work/my repo' --auto", None, cwd),
             format!("opencode -s {A} '/work/my repo' --auto")
         );
     }
