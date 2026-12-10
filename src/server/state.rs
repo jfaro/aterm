@@ -256,6 +256,17 @@ impl AppState {
         Some(pane)
     }
 
+    /// Every pane in sidebar order, as written to the session file. A pane
+    /// whose agent has exited keeps naming the agent that owns its saved
+    /// conversation, so restore still knows which command resumes it.
+    pub fn list_for_save(&self) -> Vec<PaneInfo> {
+        let mut panes = self.list();
+        for pane in panes.iter_mut().filter(|pane| pane.agent.is_none()) {
+            pane.agent = self.session_owners.get(&pane.id).cloned();
+        }
+        panes
+    }
+
     /// Keeps the last conversation seen, so a pane whose agent has exited or
     /// whose session record is briefly unreadable still restores it.
     pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: SessionId) {
@@ -409,6 +420,20 @@ mod tests {
         state.apply_detection(1, None, detection(AgentState::Unknown), 3);
         state.apply_detection(1, Some("agy".into()), detection(AgentState::Idle), 4);
         assert_eq!(state.get(1).unwrap().agent_session, None);
+    }
+
+    #[test]
+    fn saved_pane_names_the_agent_that_owns_its_session() {
+        let mut state = AppState::default();
+        state.insert(pane(1));
+        let session =
+            SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
+        state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
+        state.set_agent_session(1, "claude".into(), session);
+        state.apply_detection(1, None, detection(AgentState::Unknown), 1);
+
+        assert_eq!(state.get(1).unwrap().agent, None);
+        assert_eq!(state.list_for_save()[0].agent.as_deref(), Some("claude"));
     }
 
     fn ids(state: &AppState) -> Vec<PaneId> {

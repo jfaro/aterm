@@ -582,7 +582,7 @@ impl Server {
         let folders = inner.state.folders();
         let panes = inner
             .state
-            .list()
+            .list_for_save()
             .into_iter()
             .map(|mut pane| {
                 if let Some(pid) = inner.runtimes.get(&pane.id).and_then(PaneRuntime::pid)
