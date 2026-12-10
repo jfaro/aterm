@@ -553,10 +553,12 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                if let Some((owner, session)) = agent.clone().zip(agent_session) {
+                if let Some(owner) = agent.clone()
+                    && (agent_session.is_some() || agent_args.is_some())
+                {
                     inner
                         .state
-                        .set_agent_session(id, owner, session, agent_args);
+                        .set_agent_resume(id, owner, agent_session, agent_args);
                 }
                 if let Some(cwd) = live_cwd {
                     inner.state.set_cwd(id, cwd);
@@ -684,10 +686,12 @@ impl Server {
                 agent_args: None,
             };
             inner.state.insert(info);
-            if let (Some(agent), Some(session)) = (pane.agent, pane.agent_session) {
+            if let Some(agent) = pane.agent
+                && (pane.agent_session.is_some() || pane.agent_args.is_some())
+            {
                 inner
                     .state
-                    .set_agent_session(id, agent, session, pane.agent_args);
+                    .set_agent_resume(id, agent, pane.agent_session, pane.agent_args);
             }
             inner.runtimes.insert(id, runtime);
         }

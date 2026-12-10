@@ -28,8 +28,9 @@ pub struct AppState {
     /// Every live pane, keyed by id.
     panes: BTreeMap<PaneId, PaneInfo>,
 
-    /// Manifest id of the agent that owns each pane's `agent_session`.
-    session_owners: BTreeMap<PaneId, String>,
+    /// Manifest id of the agent that owns each pane's `agent_session` and
+    /// `agent_args`.
+    resume_owners: BTreeMap<PaneId, String>,
 
     /// Top-level panes in sidebar order, shown before every folder.
     ungrouped: Vec<PaneId>,
@@ -69,7 +70,7 @@ impl AppState {
 
     pub fn remove(&mut self, id: PaneId) -> Option<PaneInfo> {
         let removed = self.panes.remove(&id)?;
-        self.session_owners.remove(&id);
+        self.resume_owners.remove(&id);
         if let Some(group) = self.group_mut(removed.folder) {
             group.retain(|&other| other != id);
         }
@@ -262,30 +263,31 @@ impl AppState {
     pub fn list_for_save(&self) -> Vec<PaneInfo> {
         let mut panes = self.list();
         for pane in panes.iter_mut().filter(|pane| pane.agent.is_none()) {
-            pane.agent = self.session_owners.get(&pane.id).cloned();
+            pane.agent = self.resume_owners.get(&pane.id).cloned();
         }
         panes
     }
 
-    /// Keeps the last conversation seen, so a pane whose agent has exited or
-    /// whose session record is briefly unreadable still restores it.
-    ///
-    /// `args` replace the saved launch arguments only when the agent reports
-    /// them, since they hold for the whole process.
-    pub fn set_agent_session(
+    /// Keeps what `agent` last reported for resuming, so a pane whose agent
+    /// has exited or whose session record is briefly unreadable still
+    /// restores it. A `session` or `args` of `None` keeps the saved one.
+    pub fn set_agent_resume(
         &mut self,
         id: PaneId,
         agent: String,
-        session: SessionId,
+        session: Option<SessionId>,
         args: Option<Vec<String>>,
     ) {
-        if let Some(pane) = self.panes.get_mut(&id) {
-            pane.agent_session = Some(session);
-            if args.is_some() {
-                pane.agent_args = args;
-            }
-            self.session_owners.insert(id, agent);
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return;
+        };
+        if session.is_some() {
+            pane.agent_session = session;
         }
+        if args.is_some() {
+            pane.agent_args = args;
+        }
+        self.resume_owners.insert(id, agent);
     }
 
     fn clear_session_if_agent_changed(&mut self, id: PaneId, next_agent: Option<&str>) {
@@ -293,11 +295,11 @@ impl AppState {
             return;
         };
         if self
-            .session_owners
+            .resume_owners
             .get(&id)
             .is_some_and(|owner| owner != next)
         {
-            self.session_owners.remove(&id);
+            self.resume_owners.remove(&id);
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.agent_session = None;
                 pane.agent_args = None;
@@ -423,7 +425,7 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_session(1, "claude".into(), session.clone(), None);
+        state.set_agent_resume(1, "claude".into(), Some(session.clone()), None);
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
         assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
@@ -443,11 +445,28 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_session(1, "claude".into(), session, None);
+        state.set_agent_resume(1, "claude".into(), Some(session), None);
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
 
         assert_eq!(state.get(1).unwrap().agent, None);
         assert_eq!(state.list_for_save()[0].agent.as_deref(), Some("claude"));
+    }
+
+    #[test]
+    fn launch_args_are_saved_without_a_session_and_dropped_on_an_agent_switch() {
+        let mut state = AppState::default();
+        state.insert(pane(1));
+        let args = vec!["--standalone".to_owned()];
+        state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
+        state.set_agent_resume(1, "opencode".into(), None, Some(args.clone()));
+        state.apply_detection(1, None, detection(AgentState::Unknown), 1);
+
+        let saved = &state.list_for_save()[0];
+        assert_eq!(saved.agent.as_deref(), Some("opencode"));
+        assert_eq!(saved.agent_args, Some(args));
+
+        state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 2);
+        assert_eq!(state.get(1).unwrap().agent_args, None);
     }
 
     fn ids(state: &AppState) -> Vec<PaneId> {
