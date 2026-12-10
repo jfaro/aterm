@@ -104,6 +104,11 @@ pub struct PaneInfo {
         skip_serializing_if = "Option::is_none"
     )]
     pub agent_session: Option<SessionId>,
+
+    /// Arguments the agent in `agent_session` was launched with, replayed on
+    /// restore, for agents that report them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_args: Option<Vec<String>>,
 }
 
 /// Drops a non-UUID saved id so one corrupt entry does not fail the whole load.

@@ -9,18 +9,24 @@ use serde::Deserialize;
 use crate::agent::LiveSession;
 use crate::agent::SessionId;
 use crate::detect::AgentState;
+use crate::shell::shell_join;
+use crate::shell::shell_split;
 
 /// What the `aterm-session` plugin publishes for one OpenCode TUI.
 #[derive(Deserialize)]
 struct Entry {
     /// `None` on the start screen, before any session exists. Parsed as a raw
-    /// string so an unexpected id never discards `status` or `title`.
+    /// string so an unexpected id never discards `status`, `title`, or `args`.
     #[serde(rename = "sessionId")]
     session_id: Option<String>,
 
     /// `None` until OpenCode has titled the session.
     #[serde(default)]
     title: Option<String>,
+
+    /// Allowlisted launch arguments of the TUI process.
+    #[serde(default)]
+    args: Option<Vec<String>>,
 
     /// Agent state reported by the TUI (`working`, `blocked`, `idle`).
     #[serde(default)]
@@ -32,6 +38,7 @@ struct Entry {
 pub struct Observation {
     pub session: LiveSession,
     pub title: Option<String>,
+    pub args: Option<Vec<String>>,
     pub status: Option<AgentState>,
 }
 
@@ -47,6 +54,7 @@ pub fn observe(registry: &Path, pids: &[i32]) -> Option<Observation> {
         LiveSession::Active(_) => entry.title,
         LiveSession::None | LiveSession::Unknown => None,
     };
+    let args = entry.args.map(|args| sanitize_flags(&args, None));
     let status = match entry.status.as_deref() {
         Some("working") => Some(AgentState::Working),
         Some("blocked") => Some(AgentState::Blocked),
@@ -56,6 +64,7 @@ pub fn observe(registry: &Path, pids: &[i32]) -> Option<Observation> {
     Some(Observation {
         session,
         title,
+        args,
         status,
     })
 }
@@ -181,12 +190,143 @@ pub fn is_subcommand_after_global_flags(tokens: &[&str]) -> bool {
     false
 }
 
+const SKIP_VALUE_FLAGS: [&str; 4] = ["prompt", "session", "log-level", "completions"];
+
+const FALSE_VALUES: [&str; 5] = ["false", "no", "off", "0", "n"];
+
+fn is_false_value(token: &str) -> bool {
+    FALSE_VALUES
+        .iter()
+        .any(|value| token.eq_ignore_ascii_case(value))
+}
+
 /// Command that brings back an OpenCode pane's own session.
-pub fn restore_command(session: Option<&SessionId>) -> String {
-    match session {
-        Some(id) => format!("opencode -s {id}"),
-        None => "opencode".to_owned(),
+///
+/// Keeps only allowlisted launch flags (`--standalone`, `--auto`, `--server`
+/// without credentials, and an optional start directory) from `launch_args`
+/// when reported by the plugin, else from `pane_command`. Never falls back to
+/// `--continue`, which could hijack another pane's session.
+pub fn restore_command(
+    session: Option<&SessionId>,
+    pane_command: &str,
+    launch_args: Option<&[String]>,
+    pane_cwd: &Path,
+) -> String {
+    let program = opencode_program(pane_command);
+    let mut argv = vec![program];
+    match launch_args {
+        Some(args) => argv.extend(sanitize_flags(args, None)),
+        None => {
+            if let Some(words) = shell_split(pane_command)
+                && let Some((prog, args)) = words.split_first()
+                && Path::new(prog).file_name() == Some("opencode".as_ref())
+            {
+                argv.extend(sanitize_flags(args, Some(pane_cwd)));
+            }
+        }
     }
+    if let Some(id) = session {
+        argv.insert(1, "-s".to_owned());
+        argv.insert(2, id.to_string());
+    }
+    shell_join(&argv)
+}
+
+fn opencode_program(pane_command: &str) -> String {
+    if let Some(words) = shell_split(pane_command)
+        && let Some(program) = words.first()
+        && Path::new(program).file_name() == Some("opencode".as_ref())
+    {
+        let path = Path::new(program);
+        // A relative path with `/` (like `./tools/opencode`) breaks if OpenCode
+        // chdir'd to a positional project directory; fall back to `opencode`.
+        if path.is_absolute() || !program.contains('/') {
+            return program.clone();
+        }
+    }
+    "opencode".to_owned()
+}
+
+/// Allowlists only flags worth replaying on restore (`--standalone`, `--auto`,
+/// `--server` without credentials, and a start directory). Drops prompts,
+/// sessions, bundled short flags, and unknown flags.
+fn sanitize_flags(args: &[String], check_relative_under: Option<&Path>) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (name, value) = match rest.split_once('=') {
+                Some((name, val)) => (name, Some(val)),
+                None => (rest, None),
+            };
+            if name == "standalone" || name == "auto" {
+                let explicit =
+                    value.or_else(|| iter.next_if(|next| is_bool_value(next)).map(String::as_str));
+                if !explicit.is_some_and(is_false_value) {
+                    kept.push(format!("--{name}"));
+                }
+                continue;
+            }
+            if name == "server" {
+                let url = value.or_else(|| iter.next().map(String::as_str));
+                if let Some(url) = url {
+                    kept.push("--server".to_owned());
+                    kept.push(strip_url_credentials(url));
+                }
+                continue;
+            }
+            if value.is_none()
+                && (SKIP_VALUE_FLAGS.contains(&name)
+                    || ((GLOBAL_BOOL_FLAGS.contains(&name)
+                        || matches!(name, "continue" | "no-continue"))
+                        && iter.peek().is_some_and(|next| is_bool_value(next))))
+            {
+                iter.next();
+            }
+            continue;
+        }
+        if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+            if !short.contains('=') {
+                match short.chars().last() {
+                    Some('p' | 's') => {
+                        iter.next();
+                    }
+                    Some('c') if iter.peek().is_some_and(|next| is_bool_value(next)) => {
+                        iter.next();
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if SUBCOMMANDS.contains(&arg.as_str()) {
+            return Vec::new();
+        }
+        let keep_dir = match check_relative_under {
+            None => true,
+            Some(cwd) => Path::new(arg).is_absolute() || cwd.join(arg).is_dir(),
+        };
+        if keep_dir {
+            kept.push(arg.clone());
+        }
+    }
+    kept
+}
+
+/// Removes `user:pass@` from a URL authority (schemed or schemeless) so
+/// credentials are never saved.
+fn strip_url_credentials(url: &str) -> String {
+    let authority_start = url.find("://").map_or(0, |i| i + 3);
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+    format!("{}{}", &url[..authority_start], &rest[at + 1..])
 }
 
 #[cfg(test)]
@@ -317,8 +457,92 @@ mod tests {
     }
 
     #[test]
-    fn restore_resumes_own_session_without_continue() {
-        assert_eq!(restore_command(Some(&id(A))), format!("opencode -s {A}"));
-        assert_eq!(restore_command(None), "opencode");
+    fn restore_resumes_own_session_and_keeps_allowlisted_flags() {
+        let cwd = Path::new("/nonexistent");
+        assert_eq!(
+            restore_command(
+                Some(&id(A)),
+                "opencode --standalone --auto --server 'http://user:pw@h:1?x=a@b' '/work/my repo'",
+                None,
+                cwd,
+            ),
+            format!(
+                "opencode -s {A} --standalone --auto --server 'http://h:1?x=a@b' '/work/my repo'"
+            )
+        );
+        assert_eq!(
+            restore_command(None, "opencode -c --auto", None, cwd),
+            "opencode --auto"
+        );
+        assert_eq!(restore_command(None, "shell", None, cwd), "opencode");
+    }
+
+    #[test]
+    fn restore_strips_prompts_sessions_bundled_flags_and_falsy_booleans() {
+        let cwd = Path::new("/nonexistent");
+        for command in [
+            "opencode -c --auto",
+            "opencode --continue true --auto",
+            "opencode -s old --auto",
+            "opencode --session=old --auto",
+            "opencode -p hi --auto",
+            "opencode -cp 'delete prod' --auto",
+            "opencode '-cp=delete prod' -cs=ses_old --auto",
+        ] {
+            assert_eq!(
+                restore_command(Some(&id(A)), command, None, cwd),
+                format!("opencode -s {A} --auto"),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            restore_command(
+                Some(&id(A)),
+                "opencode --auto false --server user:pw@127.0.0.1:49374#a@b",
+                None,
+                cwd,
+            ),
+            format!("opencode -s {A} --server '127.0.0.1:49374#a@b'")
+        );
+    }
+
+    #[test]
+    fn restore_prefers_plugin_args_keeps_absolute_binary_and_checks_relative_dir() {
+        let cwd = Path::new("/nonexistent");
+        let args = ["--standalone", "-c", "/work/my repo"].map(str::to_owned);
+        assert_eq!(
+            restore_command(Some(&id(A)), "shell", Some(&args), cwd),
+            format!("opencode -s {A} --standalone '/work/my repo'")
+        );
+        assert_eq!(
+            restore_command(
+                Some(&id(A)),
+                "/opt/oc-dev/bin/opencode --auto",
+                Some(&["--auto".to_owned()]),
+                cwd,
+            ),
+            format!("/opt/oc-dev/bin/opencode -s {A} --auto")
+        );
+        assert_eq!(
+            restore_command(
+                Some(&id(A)),
+                "./tools/opencode sub",
+                Some(&["--auto".to_owned()]),
+                cwd,
+            ),
+            format!("opencode -s {A} --auto")
+        );
+        assert_eq!(
+            restore_command(Some(&id(A)), "opencode sub --auto", None, cwd),
+            format!("opencode -s {A} --auto")
+        );
+
+        let base = std::env::temp_dir().join(format!("aterm-fish-sub-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        assert_eq!(
+            restore_command(Some(&id(A)), "opencode sub --auto", None, &base),
+            format!("opencode -s {A} sub --auto")
+        );
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

@@ -275,16 +275,23 @@ impl AppState {
         panes
     }
 
-    /// Keeps the last conversation seen, so a pane whose agent has exited or
-    /// whose session record is briefly unreadable still restores it.
-    /// `LiveSession::None` clears the saved session (e.g. after `/new`), while
-    /// `LiveSession::Unknown` keeps it. Returns `true` when `agent_session`
+    /// Keeps what `agent` last reported for resuming, so a pane whose agent
+    /// has exited or whose session record is briefly unreadable still
+    /// restores it. `LiveSession::None` clears the saved session (e.g. after
+    /// `/new`), while `LiveSession::Unknown` and `args == None` keep what was
+    /// previously saved. Returns `true` when `agent_session` or `agent_args`
     /// changed.
-    pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: LiveSession) -> bool {
+    pub fn set_agent_resume(
+        &mut self,
+        id: PaneId,
+        agent: String,
+        session: LiveSession,
+        args: Option<Vec<String>>,
+    ) -> bool {
         let Some(pane) = self.panes.get_mut(&id) else {
             return false;
         };
-        let changed = match session {
+        let mut changed = match session {
             LiveSession::Active(session_id) => {
                 if pane.agent_session.as_ref() != Some(&session_id) {
                     pane.agent_session = Some(session_id);
@@ -296,6 +303,10 @@ impl AppState {
             LiveSession::None => pane.agent_session.take().is_some(),
             LiveSession::Unknown => false,
         };
+        if args.is_some() && pane.agent_args != args {
+            pane.agent_args = args;
+            changed = true;
+        }
         self.session_owners.insert(id, agent);
         changed
     }
@@ -312,6 +323,7 @@ impl AppState {
             self.session_owners.remove(&id);
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.agent_session = None;
+                pane.agent_args = None;
             }
         }
     }
@@ -431,6 +443,7 @@ mod tests {
             folder: None,
             archived: false,
             agent_session: None,
+            agent_args: None,
         }
     }
 
@@ -445,7 +458,12 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        assert!(state.set_agent_session(1, "claude".into(), LiveSession::Active(session.clone()),));
+        assert!(state.set_agent_resume(
+            1,
+            "claude".into(),
+            LiveSession::Active(session.clone()),
+            None,
+        ));
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
         assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
@@ -459,14 +477,21 @@ mod tests {
     }
 
     #[test]
-    fn explicit_no_session_clears_saved_session() {
+    fn explicit_no_session_clears_saved_session_but_keeps_args() {
         let mut state = AppState::default();
         state.insert(pane(1));
         let session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
+        let args = vec!["--standalone".to_owned()];
         state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
-        assert!(state.set_agent_session(1, "opencode".into(), LiveSession::Active(session)));
-        assert!(state.set_agent_session(1, "opencode".into(), LiveSession::None));
+        assert!(state.set_agent_resume(
+            1,
+            "opencode".into(),
+            LiveSession::Active(session),
+            Some(args.clone()),
+        ));
+        assert!(state.set_agent_resume(1, "opencode".into(), LiveSession::None, None));
         assert_eq!(state.get(1).unwrap().agent_session, None);
+        assert_eq!(state.get(1).unwrap().agent_args, Some(args));
     }
 
     #[test]
@@ -489,12 +514,17 @@ mod tests {
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         for id in [1, 2] {
             state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
-            state.set_agent_session(id, "claude".into(), LiveSession::Active(session.clone()));
+            state.set_agent_resume(
+                id,
+                "claude".into(),
+                LiveSession::Active(session.clone()),
+                None,
+            );
             state.apply_detection(id, None, detection(AgentState::Unknown), 1);
         }
         for id in [3, 4] {
             state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
-            state.set_agent_session(id, "claude".into(), LiveSession::Unknown);
+            state.set_agent_resume(id, "claude".into(), LiveSession::Unknown, None);
             state.apply_detection(id, None, detection(AgentState::Unknown), 1);
         }
 

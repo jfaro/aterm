@@ -1,6 +1,7 @@
 //! Resumable coding agents: common session-id validation and dispatch.
 
 use std::fmt;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -90,6 +91,7 @@ pub enum ResumableAgent {
 pub struct LiveObservation {
     pub session: LiveSession,
     pub title: Option<String>,
+    pub args: Option<Vec<String>>,
     pub status: Option<AgentState>,
     /// Whether `session` reflects a fresh lookup (as opposed to keeping a
     /// previously confirmed session without re-querying).
@@ -166,6 +168,7 @@ impl ResumableAgent {
                 LiveObservation {
                     session: obs.session,
                     title: obs.title,
+                    args: obs.args,
                     status: obs.status,
                     refreshed: true,
                 }
@@ -175,12 +178,22 @@ impl ResumableAgent {
 
     /// Command that brings back a pane's own conversation.
     ///
-    /// `pane_command` is how the pane was launched; `agy` keeps its flags.
-    pub fn restore_command(self, session: Option<&SessionId>, pane_command: &str) -> String {
+    /// `pane_command` is how the pane was launched and `launch_args` the
+    /// sanitized flags reported by [`Self::observe`]; `agy` and `opencode`
+    /// keep their flags.
+    pub fn restore_command(
+        self,
+        session: Option<&SessionId>,
+        pane_command: &str,
+        launch_args: Option<&[String]>,
+        pane_cwd: &Path,
+    ) -> String {
         match self {
             Self::Claude => claude::restore_command(&claude::config_dir(), session),
             Self::Agy => agy::restore_command(&agy::data_dir(), session, pane_command),
-            Self::OpenCode => opencode::restore_command(session),
+            Self::OpenCode => {
+                opencode::restore_command(session, pane_command, launch_args, pane_cwd)
+            }
         }
     }
 }

@@ -245,6 +245,7 @@ impl Server {
             folder: params.folder,
             archived: false,
             agent_session: None,
+            agent_args: None,
         };
         inner.state.insert(info.clone());
         inner.runtimes.insert(id, runtime);
@@ -556,8 +557,10 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                let session_changed = if let Some(owner) = agent.clone() {
-                    inner.state.set_agent_session(id, owner, obs.session)
+                let resume_changed = if let Some(owner) = agent.clone() {
+                    inner
+                        .state
+                        .set_agent_resume(id, owner, obs.session, obs.args)
                 } else {
                     false
                 };
@@ -565,7 +568,7 @@ impl Server {
                     inner.state.set_cwd(id, cwd);
                 }
                 let renamed = inner.state.refresh_auto_name(id, &title);
-                let updated = (renamed || session_changed)
+                let updated = (renamed || resume_changed)
                     .then(|| inner.state.get(id).cloned())
                     .flatten();
                 (status_changed, updated)
@@ -643,8 +646,14 @@ impl Server {
                 .agent
                 .as_deref()
                 .and_then(ResumableAgent::from_manifest_id);
-            let restore_line = resumable
-                .map(|agent| agent.restore_command(pane.agent_session.as_ref(), &pane.command));
+            let restore_line = resumable.map(|agent| {
+                agent.restore_command(
+                    pane.agent_session.as_ref(),
+                    &pane.command,
+                    pane.agent_args.as_deref(),
+                    &cwd,
+                )
+            });
 
             let id = inner.state.allocate_id();
             let runtime = match PaneRuntime::spawn(SpawnSpec {
@@ -678,13 +687,16 @@ impl Server {
                 folder,
                 archived: pane.archived,
                 agent_session: None,
+                agent_args: None,
             };
             inner.state.insert(info);
             if let Some(agent) = pane.agent {
                 let session = pane
                     .agent_session
                     .map_or(LiveSession::Unknown, LiveSession::Active);
-                inner.state.set_agent_session(id, agent, session);
+                inner
+                    .state
+                    .set_agent_resume(id, agent, session, pane.agent_args);
             }
             inner.runtimes.insert(id, runtime);
         }
