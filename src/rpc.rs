@@ -147,6 +147,8 @@ fn spawn_server_daemon() -> Result<()> {
     command
         .arg("server")
         .current_dir("/")
+        .env("ATERM_SOCKET", paths::socket_path())
+        .env("ATERM_SESSION_FILE", paths::session_path())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);

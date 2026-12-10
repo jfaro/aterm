@@ -104,7 +104,7 @@ pub async fn run(fresh: bool) -> Result<()> {
     }
 
     let monitor_server = Arc::clone(&server);
-    std::thread::Builder::new()
+    let monitor_handle = std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor(&monitor_server))?;
 
@@ -127,7 +127,13 @@ pub async fn run(fresh: bool) -> Result<()> {
     // Let in-flight responses (e.g. to `server.stop`) reach their clients.
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.stopping.store(true, Ordering::Release);
-    server.save_session();
+    let _ = tokio::task::spawn_blocking(move || monitor_handle.join()).await;
+    let final_server = Arc::clone(&server);
+    let _ = tokio::task::spawn_blocking(move || {
+        final_server.detect(&mut HashMap::new(), &mut HashMap::new(), true);
+        final_server.save_session();
+    })
+    .await;
     server.inner.lock().unwrap().runtimes.clear();
     let _ = std::fs::remove_file(&socket);
     Ok(())
@@ -544,8 +550,8 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                if let Some((owner, session)) = agent.clone().zip(agent_session) {
-                    inner.state.set_agent_session(id, owner, session);
+                if let Some(owner) = agent.clone() {
+                    inner.state.set_agent_session(id, owner, agent_session);
                 }
                 if let Some(cwd) = live_cwd {
                     inner.state.set_cwd(id, cwd);
@@ -577,7 +583,7 @@ impl Server {
         let folders = inner.state.folders();
         let panes = inner
             .state
-            .list()
+            .list_for_save()
             .into_iter()
             .map(|mut pane| {
                 if let Some(pid) = inner.runtimes.get(&pane.id).and_then(PaneRuntime::pid)
@@ -667,8 +673,8 @@ impl Server {
                 agent_session: None,
             };
             inner.state.insert(info);
-            if let (Some(agent), Some(session)) = (pane.agent, pane.agent_session) {
-                inner.state.set_agent_session(id, agent, session);
+            if let Some(agent) = pane.agent {
+                inner.state.set_agent_session(id, agent, pane.agent_session);
             }
             inner.runtimes.insert(id, runtime);
         }

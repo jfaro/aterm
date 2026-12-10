@@ -6,6 +6,7 @@
 //! impls, so an old file keeps loading even after the schema moves on.
 //! `SavedSession` is always an alias for the current (latest) version.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -68,6 +69,7 @@ pub fn save(folders: Vec<FolderInfo>, panes: Vec<PaneInfo>, path: &Path) -> std:
 
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&tagged)?)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     std::fs::rename(&tmp, path)
 }
 
