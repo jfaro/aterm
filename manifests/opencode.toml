@@ -12,9 +12,11 @@ any = [
   { contains = ["enter submit", "esc dismiss"] },
 ]
 
+# "esc interrupt", "esc again to interrupt" once Esc is pressed, or either
+# elided in the middle ("esc aga...nterrupt") on a narrow pane.
 [[rules]]
 id = "interrupt_hint"
 state = "working"
 priority = 100
 region = "bottom(3)"
-contains = ["esc interrupt"]
+regex = ['esc\s.*nterrupt']

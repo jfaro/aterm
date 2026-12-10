@@ -474,6 +474,15 @@ mod tests {
             ),
             AgentState::Working
         );
+        for hint in ["esc again to interrupt", "esc aga...nterrupt"] {
+            assert_eq!(
+                state_of(&format!(
+                    "  ╹▀▀▀▀▀▀\n   ⬝⬝⬝⬝⬝■■■{hint}  ↓ 1 shell · 11.5K (1%) · $0.02  ctrl+p commands"
+                )),
+                AgentState::Working,
+                "{hint}"
+            );
+        }
         assert_eq!(
             state_of(
                 "  ┃  △ Permission required\n  ┃  $ echo hi\n  ┃\n  ┃   Allow once   Always allow   Reject     ctrl+f fullscreen  ⇆ select  enter confirm\n  ┃       /private/tmp/oc-scratch"
