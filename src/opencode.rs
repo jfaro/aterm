@@ -5,11 +5,14 @@
 //! that as `<registry>/<pid>.json`, where the registry is
 //! [`crate::paths::opencode_registry_dir`] and the pid is the TUI's.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::agent::LiveSession;
 use crate::agent::SessionId;
+use crate::detect::AgentState;
 use crate::shell::shell_join;
 use crate::shell::shell_split;
 
@@ -21,10 +24,16 @@ struct Entry {
     session_id: Option<SessionId>,
 
     /// `None` until OpenCode has titled the session.
+    #[serde(default)]
     title: Option<String>,
 
     /// Command line arguments of the TUI process.
+    #[serde(default)]
     args: Option<Vec<String>>,
+
+    /// Agent state reported by the TUI (`working`, `blocked`, `idle`).
+    #[serde(default)]
+    status: Option<String>,
 }
 
 /// The entry of the OpenCode TUI among `pids`. `None` when the plugin is not
@@ -36,10 +45,55 @@ fn entry(registry: &Path, pids: &[i32]) -> Option<Entry> {
     })
 }
 
-/// The session the OpenCode TUI among `pids` shows right now. `None` on the
-/// start screen, or when the plugin is not installed.
-pub fn live_session(registry: &Path, pids: &[i32]) -> Option<SessionId> {
-    entry(registry, pids)?.session_id
+/// The session the OpenCode TUI among `pids` shows right now.
+pub fn live_session(registry: &Path, pids: &[i32]) -> LiveSession {
+    match entry(registry, pids) {
+        Some(Entry {
+            session_id: Some(id),
+            ..
+        }) => LiveSession::Active(id),
+        Some(Entry {
+            session_id: None, ..
+        }) => LiveSession::None,
+        None => LiveSession::Unknown,
+    }
+}
+
+/// The agent status reported by the OpenCode TUI among `pids`.
+pub fn live_status(registry: &Path, pids: &[i32]) -> Option<AgentState> {
+    match entry(registry, pids)?.status.as_deref() {
+        Some("working") => Some(AgentState::Working),
+        Some("blocked") => Some(AgentState::Blocked),
+        Some("idle") => Some(AgentState::Idle),
+        _ => None,
+    }
+}
+
+/// Removes registry files whose OpenCode process is no longer alive.
+pub fn prune_stale_entries(registry: &Path) {
+    let Ok(entries) = std::fs::read_dir(registry) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension() != Some(OsStr::new("json")) {
+            continue;
+        }
+        let Some(pid) = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.parse::<i32>().ok())
+            .filter(|&pid| pid > 0)
+        else {
+            continue;
+        };
+        // SAFETY: signal 0 checks whether `pid` exists without sending a signal.
+        let missing = unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if missing {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// The arguments the OpenCode TUI among `pids` was launched with.
@@ -197,19 +251,28 @@ mod tests {
             &[
                 (
                     10,
-                    &format!(r#"{{"sessionId":"{A}","title":"Fix bug","args":["--auto"]}}"#),
+                    &format!(
+                        r#"{{"sessionId":"{A}","title":"Fix bug","args":["--auto"],"status":"working"}}"#
+                    ),
                 ),
-                (11, &format!(r#"{{"sessionId":"{B}","title":"Fix bug"}}"#)),
-                (12, r#"{"sessionId":null,"title":null}"#),
+                (
+                    11,
+                    &format!(r#"{{"sessionId":"{B}","title":"Fix bug","status":"blocked"}}"#),
+                ),
+                (12, r#"{"sessionId":null,"title":null,"status":"idle"}"#),
             ],
         );
 
-        assert_eq!(live_session(&dir, &[1, 10, 2]), Some(id(A)));
-        assert_eq!(live_session(&dir, &[11]), Some(id(B)));
-        assert_eq!(live_session(&dir, &[12]), None);
-        assert_eq!(live_session(&dir, &[99]), None);
+        assert_eq!(live_session(&dir, &[1, 10, 2]), LiveSession::Active(id(A)));
+        assert_eq!(live_session(&dir, &[11]), LiveSession::Active(id(B)));
+        assert_eq!(live_session(&dir, &[12]), LiveSession::None);
+        assert_eq!(live_session(&dir, &[99]), LiveSession::Unknown);
         assert_eq!(launch_args(&dir, &[10]), Some(vec!["--auto".to_owned()]));
         assert_eq!(launch_args(&dir, &[11]), None);
+        assert_eq!(live_status(&dir, &[10]), Some(AgentState::Working));
+        assert_eq!(live_status(&dir, &[11]), Some(AgentState::Blocked));
+        assert_eq!(live_status(&dir, &[12]), Some(AgentState::Idle));
+        assert_eq!(live_status(&dir, &[99]), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -220,7 +283,29 @@ mod tests {
             &[(10, r#"{"sessionId":"../../x","title":null}"#)],
         );
 
-        assert_eq!(live_session(&dir, &[10]), None);
+        assert_eq!(live_session(&dir, &[10]), LiveSession::Unknown);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prune_stale_entries_drops_dead_pids_only() {
+        let live_pid = std::process::id() as i32;
+        let dead_pid = i32::MAX;
+        let dir = registry(
+            "prune",
+            &[
+                (live_pid, r#"{"sessionId":null,"title":null}"#),
+                (dead_pid, r#"{"sessionId":null,"title":null}"#),
+            ],
+        );
+        let tmp_file = dir.join(format!("{dead_pid}.json.tmp"));
+        std::fs::write(&tmp_file, "{}").unwrap();
+
+        prune_stale_entries(&dir);
+
+        assert!(dir.join(format!("{live_pid}.json")).exists());
+        assert!(!dir.join(format!("{dead_pid}.json")).exists());
+        assert!(tmp_file.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

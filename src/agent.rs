@@ -7,8 +7,22 @@ use serde::Serialize;
 
 use crate::agy;
 use crate::claude;
+use crate::detect::AgentState;
 use crate::opencode;
 use crate::paths;
+
+/// Result of querying a running agent for its active conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveSession {
+    /// The agent is showing this conversation.
+    Active(SessionId),
+
+    /// The agent explicitly reported it is not showing a conversation.
+    None,
+
+    /// The agent does not report a live session, or its record is absent.
+    Unknown,
+}
 
 /// An agent conversation id: a UUID (Claude, agy) or an OpenCode id such as
 /// `ses_da31779aeffeoahL7CeyadTFj8` (`ses_`, 12 lowercase hex digits, 14
@@ -79,11 +93,22 @@ impl ResumableAgent {
     }
 
     /// The conversation the agent process among `pids` is running right now.
-    pub fn live_session(self, pids: &[i32]) -> Option<SessionId> {
+    pub fn live_session(self, pids: &[i32]) -> LiveSession {
         match self {
-            Self::Claude => claude::live_session(&claude::config_dir(), pids),
-            Self::Agy => agy::live_session(&agy::data_dir(), pids),
+            Self::Claude => claude::live_session(&claude::config_dir(), pids)
+                .map_or(LiveSession::Unknown, LiveSession::Active),
+            Self::Agy => agy::live_session(&agy::data_dir(), pids)
+                .map_or(LiveSession::Unknown, LiveSession::Active),
             Self::OpenCode => opencode::live_session(&paths::opencode_registry_dir(), pids),
+        }
+    }
+
+    /// The agent status reported directly by the process among `pids`, when
+    /// available, supplementing screen-based manifest rules.
+    pub fn live_status(self, pids: &[i32]) -> Option<AgentState> {
+        match self {
+            Self::Claude | Self::Agy => None,
+            Self::OpenCode => opencode::live_status(&paths::opencode_registry_dir(), pids),
         }
     }
 

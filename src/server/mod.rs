@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 
+use crate::agent::LiveSession;
 use crate::agent::ResumableAgent;
 use crate::detect::AgentState;
 use crate::detect::Detection;
@@ -41,6 +42,7 @@ use crate::detect::Detectors;
 use crate::detect::Snapshot;
 use crate::detect::process;
 use crate::keys;
+use crate::opencode;
 use crate::paths;
 use crate::protocol::Event;
 use crate::protocol::FolderInfo;
@@ -99,6 +101,7 @@ pub async fn run(fresh: bool) -> Result<()> {
     eprintln!("aterm server listening on {}", socket.display());
 
     let server = Arc::new(Server::new(socket.clone()));
+    opencode::prune_stale_entries(&paths::opencode_registry_dir());
     if !fresh && let Some(saved) = session::load(&paths::session_path()) {
         server.restore(saved);
     }
@@ -505,9 +508,11 @@ impl Server {
             let agent_session = if lookup {
                 group
                     .zip(resumable)
-                    .and_then(|(group, resumable)| resumable.live_session(&group.pids))
+                    .map_or(LiveSession::Unknown, |(group, resumable)| {
+                        resumable.live_session(&group.pids)
+                    })
             } else {
-                None
+                LiveSession::Unknown
             };
             let agent_args = if lookup {
                 group
@@ -517,7 +522,10 @@ impl Server {
                 None
             };
             let live = if lookup {
-                agent_session.as_ref()
+                match &agent_session {
+                    LiveSession::Active(id) => Some(id),
+                    LiveSession::None | LiveSession::Unknown => None,
+                }
             } else {
                 known_session.as_ref()
             };
@@ -532,10 +540,17 @@ impl Server {
             let detection = match manifest {
                 Some(manifest) => {
                     let (title, lines) = terminal.detection_snapshot();
-                    manifest.detect(&Snapshot {
+                    let screen = manifest.detect(&Snapshot {
                         title: &title,
                         lines: &lines,
-                    })
+                    });
+                    match resumable.and_then(|r| r.live_status(pids)) {
+                        Some(state) if screen.state != AgentState::Blocked => Detection {
+                            state,
+                            rule: (state != AgentState::Idle).then(|| "plugin".into()),
+                        },
+                        _ => screen,
+                    }
                 }
                 None => Detection {
                     state: AgentState::Unknown,
@@ -554,7 +569,7 @@ impl Server {
                     unix_millis(SystemTime::now()),
                 );
                 if let Some(owner) = agent.clone()
-                    && (agent_session.is_some() || agent_args.is_some())
+                    && (agent_session != LiveSession::Unknown || agent_args.is_some())
                 {
                     inner
                         .state
@@ -689,9 +704,12 @@ impl Server {
             if let Some(agent) = pane.agent
                 && (pane.agent_session.is_some() || pane.agent_args.is_some())
             {
+                let session = pane
+                    .agent_session
+                    .map_or(LiveSession::Unknown, LiveSession::Active);
                 inner
                     .state
-                    .set_agent_resume(id, agent, pane.agent_session, pane.agent_args);
+                    .set_agent_resume(id, agent, session, pane.agent_args);
             }
             inner.runtimes.insert(id, runtime);
         }
@@ -748,6 +766,7 @@ fn monitor(server: &Server) {
             );
         }
         if tick.is_multiple_of(AUTOSAVE_EVERY) {
+            opencode::prune_stale_entries(&paths::opencode_registry_dir());
             server.save_session();
         }
     }

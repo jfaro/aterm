@@ -7,7 +7,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
-use crate::agent::SessionId;
+use crate::agent::LiveSession;
 use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::protocol::FolderId;
@@ -270,19 +270,23 @@ impl AppState {
 
     /// Keeps what `agent` last reported for resuming, so a pane whose agent
     /// has exited or whose session record is briefly unreadable still
-    /// restores it. A `session` or `args` of `None` keeps the saved one.
+    /// restores it. `LiveSession::None` clears the saved session (for example
+    /// on a start screen after `/new`), while `LiveSession::Unknown` and
+    /// `args == None` keep what was previously saved.
     pub fn set_agent_resume(
         &mut self,
         id: PaneId,
         agent: String,
-        session: Option<SessionId>,
+        session: LiveSession,
         args: Option<Vec<String>>,
     ) {
         let Some(pane) = self.panes.get_mut(&id) else {
             return;
         };
-        if session.is_some() {
-            pane.agent_session = session;
+        match session {
+            LiveSession::Active(session_id) => pane.agent_session = Some(session_id),
+            LiveSession::None => pane.agent_session = None,
+            LiveSession::Unknown => {}
         }
         if args.is_some() {
             pane.agent_args = args;
@@ -393,6 +397,7 @@ fn clean_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::SessionId;
 
     fn pane(id: PaneId) -> PaneInfo {
         PaneInfo {
@@ -425,7 +430,12 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_resume(1, "claude".into(), Some(session.clone()), None);
+        state.set_agent_resume(
+            1,
+            "claude".into(),
+            LiveSession::Active(session.clone()),
+            None,
+        );
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
         assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
@@ -445,7 +455,7 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_resume(1, "claude".into(), Some(session), None);
+        state.set_agent_resume(1, "claude".into(), LiveSession::Active(session), None);
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
 
         assert_eq!(state.get(1).unwrap().agent, None);
@@ -458,7 +468,7 @@ mod tests {
         state.insert(pane(1));
         let args = vec!["--standalone".to_owned()];
         state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
-        state.set_agent_resume(1, "opencode".into(), None, Some(args.clone()));
+        state.set_agent_resume(1, "opencode".into(), LiveSession::None, Some(args.clone()));
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
 
         let saved = &state.list_for_save()[0];
@@ -467,6 +477,25 @@ mod tests {
 
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 2);
         assert_eq!(state.get(1).unwrap().agent_args, None);
+    }
+
+    #[test]
+    fn explicit_no_session_clears_saved_session_but_keeps_args() {
+        let mut state = AppState::default();
+        state.insert(pane(1));
+        let session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
+        let args = vec!["--auto".to_owned()];
+        state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
+        state.set_agent_resume(
+            1,
+            "opencode".into(),
+            LiveSession::Active(session),
+            Some(args.clone()),
+        );
+
+        state.set_agent_resume(1, "opencode".into(), LiveSession::None, None);
+        assert_eq!(state.get(1).unwrap().agent_session, None);
+        assert_eq!(state.get(1).unwrap().agent_args, Some(args));
     }
 
     fn ids(state: &AppState) -> Vec<PaneId> {

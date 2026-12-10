@@ -6,6 +6,27 @@ import { join } from "node:path"
 
 const POLL_MS = 500
 const DEFAULT_TITLE = /^(New|Child) session - \d{4}-\d{2}-\d{2}T/
+const STATUS_EVENTS = [
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "permission.asked",
+  "permission.replied",
+]
+
+function sessionStatus(api, sessionId) {
+  if (!sessionId) return "idle"
+  const rootId = api.data.session.root?.(sessionId) ?? sessionId
+  const family = api.data.session.family?.(rootId) ?? [sessionId]
+  const ids = family.includes(sessionId) ? family : [sessionId, ...family]
+  for (const id of ids) {
+    const perms = api.data.session.permission?.list(id) ?? []
+    const forms = api.data.session.form?.list(id) ?? []
+    if (perms.length > 0 || forms.length > 0) return "blocked"
+  }
+  return api.data.session.status?.(sessionId) === "running" ? "working" : "idle"
+}
 
 export default {
   id: "aterm.session",
@@ -28,6 +49,7 @@ export default {
           sessionId,
           title: title && !DEFAULT_TITLE.test(title) ? title : null,
           args: process.argv.slice(2),
+          status: sessionStatus(api, sessionId),
         })
         if (entry === published) return
         writeFileSync(`${file}.tmp`, entry)
@@ -42,11 +64,13 @@ export default {
 
     const remove = () => rmSync(file, { force: true })
     process.on("exit", remove)
+    const unsubs = STATUS_EVENTS.map((event) => api.data.on?.(event, publish)).filter(Boolean)
     const timer = setInterval(publish, POLL_MS)
     publish()
 
     return () => {
       clearInterval(timer)
+      for (const unsub of unsubs) unsub()
       process.off("exit", remove)
       remove()
     }
