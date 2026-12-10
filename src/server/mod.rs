@@ -34,6 +34,7 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 
+use crate::agent::LiveSession;
 use crate::agent::ResumableAgent;
 use crate::detect::AgentState;
 use crate::detect::Detection;
@@ -41,6 +42,7 @@ use crate::detect::Detectors;
 use crate::detect::Snapshot;
 use crate::detect::process;
 use crate::keys;
+use crate::opencode;
 use crate::paths;
 use crate::protocol::Event;
 use crate::protocol::FolderInfo;
@@ -99,6 +101,7 @@ pub async fn run(fresh: bool) -> Result<()> {
     eprintln!("aterm server listening on {}", socket.display());
 
     let server = Arc::new(Server::new(socket.clone()));
+    opencode::prune_stale_entries(&paths::opencode_registry_dir());
     if !fresh && let Some(saved) = session::load(&paths::session_path()) {
         server.restore(saved);
     }
@@ -507,42 +510,45 @@ impl Server {
             let confirmed =
                 known_session.is_some() && pgid.is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
             let lookup = force || !confirmed;
-            let agent_session = if lookup {
-                group
-                    .zip(resumable)
-                    .and_then(|(group, resumable)| resumable.live_session(&group.pids))
-            } else {
-                None
-            };
-            let live = if lookup {
-                agent_session.as_ref()
-            } else {
-                known_session.as_ref()
+            let pids = group.map_or(&[][..], |group| &group.pids);
+            let obs =
+                resumable.map(|resumable| resumable.observe(pids, lookup, known_session.as_ref()));
+            let live = match &obs {
+                Some(obs) if obs.refreshed => match &obs.session {
+                    LiveSession::Active(id) => Some(id),
+                    LiveSession::None | LiveSession::Unknown => None,
+                },
+                Some(_) => known_session.as_ref(),
+                None => None,
             };
             match (live, pgid) {
                 (Some(_), Some(pgid)) => live_in.insert(id, pgid),
                 _ => live_in.remove(&id),
             };
-            let conversation_title = resumable
-                .zip(live)
-                .and_then(|(resumable, session)| resumable.conversation_title(session));
+            let obs = obs.unwrap_or_default();
             let detection = match manifest {
-                Some(manifest) => {
-                    let (title, lines) = terminal.detection_snapshot();
-                    manifest.detect(&Snapshot {
-                        title: &title,
-                        lines: &lines,
-                    })
-                }
+                Some(manifest) => match obs.status {
+                    Some(state) => Detection {
+                        state,
+                        rule: (state != AgentState::Idle).then(|| "plugin".into()),
+                    },
+                    None => {
+                        let (title, lines) = terminal.detection_snapshot();
+                        manifest.detect(&Snapshot {
+                            title: &title,
+                            lines: &lines,
+                        })
+                    }
+                },
                 None => Detection {
                     state: AgentState::Unknown,
                     rule: None,
                 },
             };
             let agent = manifest.map(|m| m.id.clone());
-            let title = conversation_title.unwrap_or_else(|| terminal.title());
+            let title = obs.title.unwrap_or_else(|| terminal.title());
 
-            let (status_changed, renamed) = {
+            let (status_changed, updated) = {
                 let mut inner = self.inner.lock().unwrap();
                 let status_changed = inner.state.apply_detection(
                     id,
@@ -550,18 +556,19 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                if let Some(owner) = agent.clone() {
-                    inner.state.set_agent_session(id, owner, agent_session);
-                }
+                let session_changed = if let Some(owner) = agent.clone() {
+                    inner.state.set_agent_session(id, owner, obs.session)
+                } else {
+                    false
+                };
                 if let Some(cwd) = live_cwd {
                     inner.state.set_cwd(id, cwd);
                 }
-                let renamed = inner
-                    .state
-                    .refresh_auto_name(id, &title)
+                let renamed = inner.state.refresh_auto_name(id, &title);
+                let updated = (renamed || session_changed)
                     .then(|| inner.state.get(id).cloned())
                     .flatten();
-                (status_changed, renamed)
+                (status_changed, updated)
             };
             if status_changed {
                 self.emit(
@@ -569,7 +576,7 @@ impl Server {
                     json!({ "pane": id, "agent": agent, "status": detection.state }),
                 );
             }
-            if let Some(info) = renamed {
+            if let Some(info) = updated {
                 self.emit(events::PANE_UPDATED, json!({ "pane": id, "info": info }));
             }
         }
@@ -674,7 +681,10 @@ impl Server {
             };
             inner.state.insert(info);
             if let Some(agent) = pane.agent {
-                inner.state.set_agent_session(id, agent, pane.agent_session);
+                let session = pane
+                    .agent_session
+                    .map_or(LiveSession::Unknown, LiveSession::Active);
+                inner.state.set_agent_session(id, agent, session);
             }
             inner.runtimes.insert(id, runtime);
         }
@@ -731,6 +741,7 @@ fn monitor(server: &Server) {
             );
         }
         if tick.is_multiple_of(AUTOSAVE_EVERY) {
+            opencode::prune_stale_entries(&paths::opencode_registry_dir());
             server.save_session();
         }
     }

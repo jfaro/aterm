@@ -5,6 +5,7 @@ mod cli;
 mod client;
 mod detect;
 mod keys;
+mod opencode;
 mod paths;
 mod protocol;
 mod rpc;

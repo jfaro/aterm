@@ -18,6 +18,13 @@ pub fn log_path() -> PathBuf {
     socket_path().with_extension("log")
 }
 
+/// `<socket>.opencode`: one `<pid>.json` per running OpenCode TUI.
+pub fn opencode_registry_dir() -> PathBuf {
+    let mut dir = socket_path().into_os_string();
+    dir.push(".opencode");
+    PathBuf::from(dir)
+}
+
 /// Path to the saved session (panes, folders), restored on server startup.
 /// Unlike the socket, this must survive a reboot, so it lives outside `/tmp`.
 /// `ATERM_SESSION_FILE` overrides the default, mainly for tests. Relative
