@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
+use crate::opencode;
+
 const INTERPRETERS: [&str; 11] = [
     "node", "bun", "deno", "python", "python3", "ruby", "env", "sh", "bash", "zsh", "fish",
 ];
@@ -102,10 +104,19 @@ fn parse_ps_with_argv(
             }
         };
 
+        if base == "opencode" && opencode::is_subcommand_after_global_flags(&tail_tokens) {
+            continue;
+        }
+
         group.names.push(comm.to_owned());
         if INTERPRETERS.contains(&base)
-            && let Some((script, _)) = interpreter_target(base, &tail_tokens)
+            && let Some((script, rest)) = interpreter_target(base, &tail_tokens)
         {
+            if executable_basename(script) == "opencode"
+                && opencode::is_subcommand_after_global_flags(rest)
+            {
+                continue;
+            }
             group.names.push(script.to_owned());
         }
     }
@@ -258,6 +269,36 @@ mod tests {
         assert_eq!(groups[&30].names, vec!["node", "/opt/bin/codex"]);
         assert_eq!(groups[&40].names, vec!["bash", "/opt/bin/codex"]);
         assert_eq!(groups[&50].names, vec!["node", "/opt/bin/codex"]);
+    }
+
+    #[test]
+    fn skips_opencode_non_tui_subcommands_while_keeping_prompt_tu_is() {
+        let comm = concat!(
+            "  10 101 S+   /Users/me/Application Support/opencode/opencode\n",
+            "  20 201 S+   opencode\n",
+            "  30 301 S+   /Users/me/Application Support/opencode/opencode\n",
+            "  40 401 S+   /Users/me/Application Support/opencode/opencode\n",
+            "  50 501 S+   node\n",
+            "  60 601 S+   env\n",
+        );
+        let args = concat!(
+            "  101 /Users/me/Application Support/opencode/opencode serve --port 49500\n",
+            "  201 /opt/With Spaces/opencode serve --port 49501\n",
+            "  301 /Users/me/Application Support/opencode/opencode --prompt please run tests\n",
+            "  401 /Users/me/Application Support/opencode/opencode --print-logs serve --port 49503\n",
+            "  501 node /opt/bin/opencode serve --port 49500\n",
+            "  601 env FOO=1 opencode run hi\n",
+        );
+        let groups = parse_ps(comm, args);
+        assert!(groups[&10].names.is_empty());
+        assert!(groups[&20].names.is_empty());
+        assert_eq!(
+            groups[&30].names,
+            vec!["/Users/me/Application Support/opencode/opencode"]
+        );
+        assert!(groups[&40].names.is_empty());
+        assert_eq!(groups[&50].names, vec!["node"]);
+        assert_eq!(groups[&60].names, vec!["env"]);
     }
 
     #[test]

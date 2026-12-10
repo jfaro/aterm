@@ -7,7 +7,7 @@ use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
 
-use crate::agent::SessionId;
+use crate::agent::LiveSession;
 use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::protocol::FolderId;
@@ -277,13 +277,27 @@ impl AppState {
 
     /// Keeps the last conversation seen, so a pane whose agent has exited or
     /// whose session record is briefly unreadable still restores it.
-    pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: Option<SessionId>) {
-        if let Some(pane) = self.panes.get_mut(&id) {
-            if session.is_some() {
-                pane.agent_session = session;
+    /// `LiveSession::None` clears the saved session (e.g. after `/new`), while
+    /// `LiveSession::Unknown` keeps it. Returns `true` when `agent_session`
+    /// changed.
+    pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: LiveSession) -> bool {
+        let Some(pane) = self.panes.get_mut(&id) else {
+            return false;
+        };
+        let changed = match session {
+            LiveSession::Active(session_id) => {
+                if pane.agent_session.as_ref() != Some(&session_id) {
+                    pane.agent_session = Some(session_id);
+                    true
+                } else {
+                    false
+                }
             }
-            self.session_owners.insert(id, agent);
-        }
+            LiveSession::None => pane.agent_session.take().is_some(),
+            LiveSession::Unknown => false,
+        };
+        self.session_owners.insert(id, agent);
+        changed
     }
 
     fn clear_session_if_agent_changed(&mut self, id: PaneId, next_agent: Option<&str>) {
@@ -399,6 +413,7 @@ fn clean_title(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::SessionId;
 
     fn pane(id: PaneId) -> PaneInfo {
         PaneInfo {
@@ -430,7 +445,7 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_session(1, "claude".into(), Some(session.clone()));
+        assert!(state.set_agent_session(1, "claude".into(), LiveSession::Active(session.clone()),));
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
         assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
@@ -440,6 +455,17 @@ mod tests {
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 3);
         state.apply_detection(1, Some("agy".into()), detection(AgentState::Idle), 4);
+        assert_eq!(state.get(1).unwrap().agent_session, None);
+    }
+
+    #[test]
+    fn explicit_no_session_clears_saved_session() {
+        let mut state = AppState::default();
+        state.insert(pane(1));
+        let session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
+        state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
+        assert!(state.set_agent_session(1, "opencode".into(), LiveSession::Active(session)));
+        assert!(state.set_agent_session(1, "opencode".into(), LiveSession::None));
         assert_eq!(state.get(1).unwrap().agent_session, None);
     }
 
@@ -463,12 +489,12 @@ mod tests {
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         for id in [1, 2] {
             state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
-            state.set_agent_session(id, "claude".into(), Some(session.clone()));
+            state.set_agent_session(id, "claude".into(), LiveSession::Active(session.clone()));
             state.apply_detection(id, None, detection(AgentState::Unknown), 1);
         }
         for id in [3, 4] {
             state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
-            state.set_agent_session(id, "claude".into(), None);
+            state.set_agent_session(id, "claude".into(), LiveSession::Unknown);
             state.apply_detection(id, None, detection(AgentState::Unknown), 1);
         }
 
