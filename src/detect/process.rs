@@ -89,7 +89,11 @@ fn parse_ps(comm_output: &str, args_output: &str) -> HashMap<i32, ProcessGroup> 
         let tail_tokens: Vec<&str> = tail.split_whitespace().collect();
         let base = executable_basename(comm);
 
-        if base == "opencode" && opencode::is_subcommand_args(&tail_tokens) {
+        if base == "opencode"
+            && tail_tokens
+                .first()
+                .is_some_and(|tok| opencode::is_subcommand_token(tok))
+        {
             continue;
         }
 
@@ -117,6 +121,19 @@ fn tail_after_executable<'a>(comm: &str, full_args: &'a str) -> &'a str {
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
         return rest.trim_start();
+    }
+    // On Linux, `comm` is a basename (e.g. `opencode`) while `args` may begin
+    // with a full path containing spaces (`/opt/With Spaces/opencode serve`).
+    let base = executable_basename(comm);
+    let needle = format!("/{base}");
+    let mut offset = 0;
+    while let Some(pos) = full_args[offset..].find(&needle) {
+        let after = offset + pos + needle.len();
+        let rest = &full_args[after..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            return rest.trim_start();
+        }
+        offset = after;
     }
     full_args
         .split_once(char::is_whitespace)
@@ -149,17 +166,26 @@ mod tests {
             "  10 102 S+   /Users/me/My App Dir/opencode\n",
             "  20 201 S+   vi\n",
             "  30 301 S+   /Users/me/Application Support/dx/opencode\n",
+            "  40 401 S+   opencode\n",
+            "  50 501 S+   /Users/me/Application Support/dx/opencode\n",
         );
         let args = concat!(
             "  101 /Users/me/My App Dir/opencode -s old\n",
             "  102 /Users/me/My App Dir/opencode --auto\n",
             "  201 vi opencode\n",
             "  301 /Users/me/Application Support/dx/opencode serve --port 49500\n",
+            "  401 /opt/With Spaces/opencode serve --port 49501\n",
+            "  501 /Users/me/Application Support/dx/opencode --prompt please run tests\n",
         );
         let groups = parse_ps(comm, args);
         assert_eq!(groups[&10].pids, vec![102]);
         assert_eq!(groups[&10].names, vec!["/Users/me/My App Dir/opencode"]);
         assert_eq!(groups[&20].names, vec!["vi"]);
         assert!(groups[&30].names.is_empty());
+        assert!(groups[&40].names.is_empty());
+        assert_eq!(
+            groups[&50].names,
+            vec!["/Users/me/Application Support/dx/opencode"]
+        );
     }
 }

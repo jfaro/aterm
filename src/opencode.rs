@@ -37,6 +37,42 @@ struct Entry {
     status: Option<String>,
 }
 
+/// One atomic observation read from a running OpenCode TUI's plugin record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Observation {
+    pub session: LiveSession,
+    pub title: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub status: Option<AgentState>,
+}
+
+/// Reads one consistent observation from the first matching OpenCode TUI among
+/// `pids`. Returns `None` when no plugin record exists.
+pub fn observe(registry: &Path, pids: &[i32]) -> Option<Observation> {
+    let entry = entry(registry, pids)?;
+    let session = match entry.session_id {
+        Some(raw) => SessionId::try_from(raw).map_or(LiveSession::Unknown, LiveSession::Active),
+        None => LiveSession::None,
+    };
+    let title = match &session {
+        LiveSession::Active(_) => entry.title,
+        LiveSession::None | LiveSession::Unknown => None,
+    };
+    let args = entry.args.map(|args| sanitize_flags(&args));
+    let status = match entry.status.as_deref() {
+        Some("working") => Some(AgentState::Working),
+        Some("blocked") => Some(AgentState::Blocked),
+        Some("idle") => Some(AgentState::Idle),
+        _ => None,
+    };
+    Some(Observation {
+        session,
+        title,
+        args,
+        status,
+    })
+}
+
 /// The entry of the OpenCode TUI among `pids`. `None` when the plugin is not
 /// installed or no TUI among `pids` has published one.
 fn entry(registry: &Path, pids: &[i32]) -> Option<Entry> {
@@ -44,30 +80,6 @@ fn entry(registry: &Path, pids: &[i32]) -> Option<Entry> {
         let path = registry.join(format!("{pid}.json"));
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     })
-}
-
-/// The session the OpenCode TUI among `pids` shows right now.
-pub fn live_session(registry: &Path, pids: &[i32]) -> LiveSession {
-    match entry(registry, pids) {
-        Some(Entry {
-            session_id: Some(raw),
-            ..
-        }) => SessionId::try_from(raw).map_or(LiveSession::Unknown, LiveSession::Active),
-        Some(Entry {
-            session_id: None, ..
-        }) => LiveSession::None,
-        None => LiveSession::Unknown,
-    }
-}
-
-/// The agent status reported by the OpenCode TUI among `pids`.
-pub fn live_status(registry: &Path, pids: &[i32]) -> Option<AgentState> {
-    match entry(registry, pids)?.status.as_deref() {
-        Some("working") => Some(AgentState::Working),
-        Some("blocked") => Some(AgentState::Blocked),
-        Some("idle") => Some(AgentState::Idle),
-        _ => None,
-    }
 }
 
 /// Removes registry files whose OpenCode process is no longer alive.
@@ -95,26 +107,6 @@ pub fn prune_stale_entries(registry: &Path) {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-/// Sanitized launch arguments reported by the OpenCode TUI among `pids`.
-/// Session/prompt flags and URL credentials are stripped before persisting.
-pub fn launch_args(registry: &Path, pids: &[i32]) -> Option<Vec<String>> {
-    let args = entry(registry, pids)?.args?;
-    Some(sanitize_flags(&args))
-}
-
-/// The title of `session`, shown by the OpenCode TUI among `pids`. `None`
-/// until OpenCode has titled it, or when that TUI shows another session.
-pub fn conversation_title(registry: &Path, pids: &[i32], session: &SessionId) -> Option<String> {
-    let entry = entry(registry, pids)?;
-    let shown = entry
-        .session_id
-        .and_then(|raw| SessionId::try_from(raw).ok())?;
-    if &shown != session {
-        return None;
-    }
-    entry.title
 }
 
 const CONVERSATION_FLAGS: [&str; 2] = ["c", "continue"];
@@ -145,24 +137,14 @@ const SUBCOMMANDS: [&str; 19] = [
     "serve",
 ];
 
-/// Whether `args` (everything after the `opencode` executable) invoke a
-/// non-TUI subcommand such as `serve` or `run`.
-pub fn is_subcommand_args(args: &[&str]) -> bool {
-    let mut iter = args.iter().copied();
-    while let Some(arg) = iter.next() {
-        if arg == "--" {
-            return false;
-        }
-        let Some(name) = flag_name(arg) else {
-            return SUBCOMMANDS.contains(&arg);
-        };
-        if !arg.contains('=')
-            && (CONVERSATION_VALUE_FLAGS.contains(&name) || KEPT_VALUE_FLAGS.contains(&name))
-        {
-            iter.next();
-        }
-    }
-    false
+/// Whether `first_arg` (the token immediately following the `opencode`
+/// executable) names a non-TUI subcommand such as `serve` or `run`.
+///
+/// Only the leading token is checked because `ps` flattens argv on whitespace,
+/// so scanning past value flags like `--prompt "please run tests"` would
+/// misread prompt words as subcommands.
+pub fn is_subcommand_token(first_arg: &str) -> bool {
+    SUBCOMMANDS.contains(&first_arg)
 }
 
 /// Command that brings back an OpenCode pane's own session.
@@ -198,7 +180,12 @@ fn opencode_program(pane_command: &str) -> String {
         && let Some(program) = words.first()
         && Path::new(program).file_name() == Some("opencode".as_ref())
     {
-        return program.clone();
+        let path = Path::new(program);
+        // A relative path with `/` (like `./tools/opencode`) breaks if OpenCode
+        // chdir'd to a positional project directory; fall back to `opencode`.
+        if path.is_absolute() || !program.contains('/') {
+            return program.clone();
+        }
     }
     "opencode".to_owned()
 }
@@ -214,7 +201,8 @@ fn launch_argv(pane_command: &str) -> Vec<String> {
     if Path::new(program).file_name() != Some("opencode".as_ref()) {
         return plain();
     }
-    launch_flags(program, args)
+    let program = opencode_program(pane_command);
+    launch_flags(&program, args)
 }
 
 /// `program` with the launch flags among `args` that survive a restore.
@@ -315,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn live_session_reads_the_entry_of_a_pid_in_the_group() {
+    fn observe_reads_the_entry_of_a_pid_in_the_group() {
         let dir = registry(
             "live",
             &[
@@ -329,41 +317,50 @@ mod tests {
                     11,
                     &format!(r#"{{"sessionId":"{B}","title":"Fix bug","status":"blocked"}}"#),
                 ),
-                (12, r#"{"sessionId":null,"title":null,"status":"idle"}"#),
+                (12, r#"{"sessionId":null,"title":"Stale","status":"idle"}"#),
             ],
         );
 
-        assert_eq!(live_session(&dir, &[1, 10, 2]), LiveSession::Active(id(A)));
-        assert_eq!(live_session(&dir, &[11]), LiveSession::Active(id(B)));
-        assert_eq!(live_session(&dir, &[12]), LiveSession::None);
-        assert_eq!(live_session(&dir, &[99]), LiveSession::Unknown);
-        assert_eq!(launch_args(&dir, &[10]), Some(vec!["--auto".to_owned()]));
-        assert_eq!(launch_args(&dir, &[11]), None);
-        assert_eq!(live_status(&dir, &[10]), Some(AgentState::Working));
-        assert_eq!(live_status(&dir, &[11]), Some(AgentState::Blocked));
-        assert_eq!(live_status(&dir, &[12]), Some(AgentState::Idle));
-        assert_eq!(live_status(&dir, &[99]), None);
+        let obs_a = observe(&dir, &[1, 10, 2]).unwrap();
+        assert_eq!(obs_a.session, LiveSession::Active(id(A)));
+        assert_eq!(obs_a.title.as_deref(), Some("Fix bug"));
+        assert_eq!(obs_a.args, Some(vec!["--auto".to_owned()]));
+        assert_eq!(obs_a.status, Some(AgentState::Working));
+
+        let obs_b = observe(&dir, &[11]).unwrap();
+        assert_eq!(obs_b.session, LiveSession::Active(id(B)));
+        assert_eq!(obs_b.args, None);
+        assert_eq!(obs_b.status, Some(AgentState::Blocked));
+
+        let obs_home = observe(&dir, &[12]).unwrap();
+        assert_eq!(obs_home.session, LiveSession::None);
+        assert_eq!(obs_home.title, None);
+        assert_eq!(obs_home.status, Some(AgentState::Idle));
+
+        assert_eq!(observe(&dir, &[99]), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn live_session_ignores_an_entry_with_an_invalid_id_without_dropping_status() {
+    fn observe_ignores_an_invalid_id_without_dropping_status_or_args() {
         let dir = registry(
             "invalid",
             &[(
                 10,
-                r#"{"sessionId":"../../x","title":null,"status":"working","args":["--auto","-p","secret"]}"#,
+                r#"{"sessionId":"../../x","title":"Ignored","status":"working","args":["--auto","-p","secret"]}"#,
             )],
         );
 
-        assert_eq!(live_session(&dir, &[10]), LiveSession::Unknown);
-        assert_eq!(live_status(&dir, &[10]), Some(AgentState::Working));
-        assert_eq!(launch_args(&dir, &[10]), Some(vec!["--auto".to_owned()]));
+        let obs = observe(&dir, &[10]).unwrap();
+        assert_eq!(obs.session, LiveSession::Unknown);
+        assert_eq!(obs.title, None);
+        assert_eq!(obs.status, Some(AgentState::Working));
+        assert_eq!(obs.args, Some(vec!["--auto".to_owned()]));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn launch_args_strips_prompts_and_server_credentials() {
+    fn observe_strips_prompts_and_server_credentials() {
         let dir = registry(
             "sanitize",
             &[(
@@ -372,8 +369,9 @@ mod tests {
             )],
         );
 
+        let obs = observe(&dir, &[10]).unwrap();
         assert_eq!(
-            launch_args(&dir, &[10]),
+            obs.args,
             Some(vec![
                 "--auto".to_owned(),
                 "--server".to_owned(),
@@ -384,26 +382,26 @@ mod tests {
     }
 
     #[test]
-    fn restore_keeps_explicit_opencode_binary_path_with_plugin_args() {
+    fn restore_keeps_absolute_binary_path_and_falls_back_for_relative_path() {
         let args = ["--auto"].map(str::to_owned);
         assert_eq!(
             restore_command(Some(&id(A)), "/opt/oc-dev/bin/opencode --auto", Some(&args)),
             format!("/opt/oc-dev/bin/opencode -s {A} --auto")
         );
+        assert_eq!(
+            restore_command(Some(&id(A)), "./tools/opencode sub", Some(&args)),
+            format!("opencode -s {A} --auto")
+        );
     }
 
     #[test]
-    fn subcommand_args_detects_non_tui_invocations() {
-        assert!(is_subcommand_args(&["serve", "--port", "49500"]));
-        assert!(is_subcommand_args(&["--auto", "run", "hello"]));
-        assert!(is_subcommand_args(&["reload"]));
-        assert!(!is_subcommand_args(&[]));
-        assert!(!is_subcommand_args(&["--standalone", "--auto"]));
-        assert!(!is_subcommand_args(&[
-            "--server",
-            "http://127.0.0.1:1",
-            "/work"
-        ]));
+    fn subcommand_token_detects_non_tui_subcommands() {
+        assert!(is_subcommand_token("serve"));
+        assert!(is_subcommand_token("run"));
+        assert!(is_subcommand_token("reload"));
+        assert!(!is_subcommand_token("--prompt"));
+        assert!(!is_subcommand_token("--standalone"));
+        assert!(!is_subcommand_token("/work"));
     }
 
     #[test]
@@ -425,25 +423,6 @@ mod tests {
         assert!(dir.join(format!("{live_pid}.json")).exists());
         assert!(!dir.join(format!("{dead_pid}.json")).exists());
         assert!(tmp_file.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn conversation_title_belongs_to_the_session_the_tui_shows() {
-        let dir = registry(
-            "title",
-            &[
-                (10, &format!(r#"{{"sessionId":"{A}","title":"Fix bug"}}"#)),
-                (11, &format!(r#"{{"sessionId":"{B}","title":null}}"#)),
-            ],
-        );
-
-        assert_eq!(
-            conversation_title(&dir, &[10], &id(A)).as_deref(),
-            Some("Fix bug")
-        );
-        assert_eq!(conversation_title(&dir, &[10], &id(B)), None);
-        assert_eq!(conversation_title(&dir, &[11], &id(B)), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

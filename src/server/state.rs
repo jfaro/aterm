@@ -258,14 +258,20 @@ impl AppState {
     }
 
     /// Every pane in sidebar order, as written to the session file. A shell
-    /// pane whose agent has exited keeps naming the agent that owns its saved
-    /// conversation, so restore still resumes it inside the shell.
+    /// pane or direct agent command pane whose agent is not currently detected
+    /// keeps naming the agent that owns its saved conversation, so restore
+    /// resumes that session rather than dropping it or replaying `-p`.
     pub fn list_for_save(&self) -> Vec<PaneInfo> {
         let mut panes = self.list();
-        for pane in panes.iter_mut().filter(|pane| {
-            pane.agent.is_none() && pane.command == "shell" && pane.agent_session.is_some()
-        }) {
-            pane.agent = self.resume_owners.get(&pane.id).cloned();
+        for pane in panes
+            .iter_mut()
+            .filter(|pane| pane.agent.is_none() && pane.agent_session.is_some())
+        {
+            if let Some(owner) = self.resume_owners.get(&pane.id)
+                && (pane.command == "shell" || program_name(&pane.command) == *owner)
+            {
+                pane.agent = Some(owner.clone());
+            }
         }
         panes
     }
@@ -465,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_pane_names_the_agent_that_owns_its_session_only_for_shell_panes() {
+    fn saved_pane_names_the_agent_that_owns_its_session_for_shell_and_direct_agent_panes() {
         let mut state = AppState::default();
         let mut shell_pane = pane(1);
         shell_pane.command = "shell".into();
@@ -473,22 +479,36 @@ mod tests {
         let mut bash_pane = pane(2);
         bash_pane.command = "bash".into();
         state.insert(bash_pane);
-        let session =
+        let mut direct_pane = pane(3);
+        direct_pane.command = "opencode -p 'hello'".into();
+        state.insert(direct_pane);
+
+        let claude_session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
+        let oc_session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
         for id in [1, 2] {
             state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
             state.set_agent_resume(
                 id,
                 "claude".into(),
-                LiveSession::Active(session.clone()),
+                LiveSession::Active(claude_session.clone()),
                 None,
             );
             state.apply_detection(id, None, detection(AgentState::Unknown), 1);
         }
+        state.apply_detection(3, Some("opencode".into()), detection(AgentState::Idle), 0);
+        state.set_agent_resume(
+            3,
+            "opencode".into(),
+            LiveSession::Active(oc_session),
+            Some(vec![]),
+        );
+        state.apply_detection(3, None, detection(AgentState::Unknown), 1);
 
         let saved = state.list_for_save();
         assert_eq!(saved[0].agent.as_deref(), Some("claude"));
         assert_eq!(saved[1].agent, None);
+        assert_eq!(saved[2].agent.as_deref(), Some("opencode"));
     }
 
     #[test]

@@ -6,38 +6,58 @@ import { isAbsolute, join } from "node:path"
 
 const POLL_MS = 500
 const DEFAULT_TITLE = /^(New|Child) session - \d{4}-\d{2}-\d{2}T/
-const VALUE_FLAGS = new Set(["s", "session", "p", "prompt", "server", "log-level", "completions"])
+const CONVERSATION_FLAGS = new Set(["c", "continue"])
+const CONVERSATION_VALUE_FLAGS = new Set(["s", "session", "p", "prompt"])
+const KEPT_VALUE_FLAGS = new Set(["server", "log-level", "completions"])
 const STATUS_EVENTS = [
+  "session.updated",
   "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
   "permission.asked",
   "permission.replied",
-  "session.form.create",
-  "session.form.reply",
-  "session.form.cancel",
+  "form.created",
+  "form.replied",
+  "form.cancelled",
 ]
 
-function resolveLaunchArgs(argv) {
+function stripUrlCredentials(url) {
+  const schemeEnd = url.indexOf("://")
+  if (schemeEnd === -1) return url
+  const authorityStart = schemeEnd + 3
+  const rest = url.slice(authorityStart)
+  const slash = rest.indexOf("/")
+  const authority = slash === -1 ? rest : rest.slice(0, slash)
+  const at = authority.lastIndexOf("@")
+  if (at === -1) return url
+  return url.slice(0, authorityStart) + rest.slice(at + 1)
+}
+
+function sanitizeLaunchArgs(argv) {
   const out = []
-  let afterTerminator = false
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (afterTerminator) {
-      out.push(arg)
-      continue
-    }
-    if (arg === "--") {
-      afterTerminator = true
-      out.push(arg)
-      continue
-    }
+    if (arg === "--") break
     if (arg.startsWith("-")) {
-      out.push(arg)
       const raw = arg.startsWith("--") ? arg.slice(2) : arg.slice(1)
-      if (!raw.includes("=") && VALUE_FLAGS.has(raw) && i + 1 < argv.length) {
-        out.push(argv[++i])
+      const eq = raw.indexOf("=")
+      const name = eq === -1 ? raw : raw.slice(0, eq)
+      const hasValue = eq !== -1
+      if (CONVERSATION_FLAGS.has(name)) continue
+      if (CONVERSATION_VALUE_FLAGS.has(name)) {
+        if (!hasValue && i + 1 < argv.length) i++
+        continue
+      }
+      if (name === "server" && hasValue) {
+        const prefix = arg.slice(0, arg.indexOf("=") + 1)
+        out.push(prefix + stripUrlCredentials(arg.slice(prefix.length)))
+        continue
+      }
+      out.push(arg)
+      if (!hasValue && KEPT_VALUE_FLAGS.has(name) && i + 1 < argv.length) {
+        const value = argv[++i]
+        out.push(name === "server" ? stripUrlCredentials(value) : value)
       }
       continue
     }
@@ -71,7 +91,7 @@ export default {
     const file = join(dir, `${process.pid}.json`)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
 
-    const launchArgs = resolveLaunchArgs(process.argv.slice(2))
+    const launchArgs = sanitizeLaunchArgs(process.argv.slice(2))
     let lastSessionId = null
     let published = ""
     let failed = false

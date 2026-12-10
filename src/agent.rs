@@ -12,7 +12,7 @@ use crate::opencode;
 use crate::paths;
 
 /// Result of querying a running agent for its active conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum LiveSession {
     /// The agent is showing this conversation.
     Active(SessionId),
@@ -21,6 +21,7 @@ pub enum LiveSession {
     None,
 
     /// The agent does not report a live session, or its record is absent.
+    #[default]
     Unknown,
 }
 
@@ -84,6 +85,18 @@ pub enum ResumableAgent {
     OpenCode,
 }
 
+/// One consistent snapshot of live metadata queried from a resumable agent.
+#[derive(Debug, Default)]
+pub struct LiveObservation {
+    pub session: LiveSession,
+    pub title: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub status: Option<AgentState>,
+    /// Whether `session` reflects a fresh lookup (as opposed to keeping a
+    /// previously confirmed session without re-querying).
+    pub refreshed: bool,
+}
+
 impl ResumableAgent {
     /// The resumable agent behind a detection manifest id, if any.
     pub fn from_manifest_id(id: &str) -> Option<Self> {
@@ -95,60 +108,78 @@ impl ResumableAgent {
         }
     }
 
-    /// Whether querying [`Self::live_session`] is cheap enough to run on every
-    /// output tick rather than only on forced ticks, so route changes like
-    /// `/new` are noticed immediately.
-    pub fn fast_live_session(self) -> bool {
-        matches!(self, Self::OpenCode)
-    }
-
-    /// The conversation the agent process among `pids` is running right now.
-    pub fn live_session(self, pids: &[i32]) -> LiveSession {
+    /// Reads one consistent snapshot of live metadata for the agent among
+    /// `pids`. For OpenCode this reads the plugin sidecar once; for Claude and
+    /// `agy` it queries the session only when `lookup_session` is true.
+    pub fn observe(
+        self,
+        pids: &[i32],
+        lookup_session: bool,
+        known_session: Option<&SessionId>,
+    ) -> LiveObservation {
         match self {
-            Self::Claude => claude::live_session(&claude::config_dir(), pids)
-                .map_or(LiveSession::Unknown, LiveSession::Active),
-            Self::Agy => agy::live_session(&agy::data_dir(), pids)
-                .map_or(LiveSession::Unknown, LiveSession::Active),
-            Self::OpenCode => opencode::live_session(&paths::opencode_registry_dir(), pids),
-        }
-    }
-
-    /// The agent status reported directly by the process among `pids`, when
-    /// available, supplementing screen-based manifest rules.
-    pub fn live_status(self, pids: &[i32]) -> Option<AgentState> {
-        match self {
-            Self::Claude | Self::Agy => None,
-            Self::OpenCode => opencode::live_status(&paths::opencode_registry_dir(), pids),
-        }
-    }
-
-    /// The title of `session`, which the agent process among `pids` is
-    /// running, for agents that keep it out of the window title. Claude sets
-    /// the window title itself, so this is `None`.
-    pub fn conversation_title(self, pids: &[i32], session: &SessionId) -> Option<String> {
-        match self {
-            Self::Claude => None,
-            Self::Agy => agy::conversation_title(&agy::data_dir(), session),
-            Self::OpenCode => {
-                opencode::conversation_title(&paths::opencode_registry_dir(), pids, session)
+            Self::Claude => {
+                if !lookup_session {
+                    return LiveObservation::default();
+                }
+                let session = claude::live_session(&claude::config_dir(), pids)
+                    .map_or(LiveSession::Unknown, LiveSession::Active);
+                LiveObservation {
+                    session,
+                    refreshed: true,
+                    ..LiveObservation::default()
+                }
             }
-        }
-    }
-
-    /// The arguments the agent process among `pids` was launched with, for
-    /// agents that report them, so a pane started from a shell restores with
-    /// the same flags.
-    pub fn launch_args(self, pids: &[i32]) -> Option<Vec<String>> {
-        match self {
-            Self::Claude | Self::Agy => None,
-            Self::OpenCode => opencode::launch_args(&paths::opencode_registry_dir(), pids),
+            Self::Agy => {
+                let data_dir = agy::data_dir();
+                let (session, refreshed) = if lookup_session {
+                    (
+                        agy::live_session(&data_dir, pids)
+                            .map_or(LiveSession::Unknown, LiveSession::Active),
+                        true,
+                    )
+                } else {
+                    (LiveSession::Unknown, false)
+                };
+                let active = if refreshed {
+                    match &session {
+                        LiveSession::Active(id) => Some(id),
+                        LiveSession::None | LiveSession::Unknown => None,
+                    }
+                } else {
+                    known_session
+                };
+                let title = active.and_then(|id| agy::conversation_title(&data_dir, id));
+                LiveObservation {
+                    session,
+                    title,
+                    refreshed,
+                    ..LiveObservation::default()
+                }
+            }
+            Self::OpenCode => {
+                let Some(obs) = opencode::observe(&paths::opencode_registry_dir(), pids) else {
+                    return LiveObservation {
+                        refreshed: true,
+                        ..LiveObservation::default()
+                    };
+                };
+                LiveObservation {
+                    session: obs.session,
+                    title: obs.title,
+                    args: obs.args,
+                    status: obs.status,
+                    refreshed: true,
+                }
+            }
         }
     }
 
     /// Command that brings back a pane's own conversation.
     ///
-    /// `pane_command` is how the pane was launched and `launch_args` what
-    /// [`Self::launch_args`] reported; `agy` and `opencode` keep their flags.
+    /// `pane_command` is how the pane was launched and `launch_args` the
+    /// sanitized flags reported by [`Self::observe`]; `agy` and `opencode`
+    /// keep their flags.
     pub fn restore_command(
         self,
         session: Option<&SessionId>,

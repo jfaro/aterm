@@ -107,7 +107,7 @@ pub async fn run(fresh: bool) -> Result<()> {
     }
 
     let monitor_server = Arc::clone(&server);
-    std::thread::Builder::new()
+    let monitor_handle = std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor(&monitor_server))?;
 
@@ -130,8 +130,13 @@ pub async fn run(fresh: bool) -> Result<()> {
     // Let in-flight responses (e.g. to `server.stop`) reach their clients.
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.stopping.store(true, Ordering::Release);
-    server.detect(&mut HashMap::new(), &mut HashMap::new(), true);
-    server.save_session();
+    let _ = tokio::task::spawn_blocking(move || monitor_handle.join()).await;
+    let final_server = Arc::clone(&server);
+    let _ = tokio::task::spawn_blocking(move || {
+        final_server.detect(&mut HashMap::new(), &mut HashMap::new(), true);
+        final_server.save_session();
+    })
+    .await;
     server.inner.lock().unwrap().runtimes.clear();
     let _ = std::fs::remove_file(&socket);
     Ok(())
@@ -505,26 +510,13 @@ impl Server {
             let resumable = manifest.and_then(|m| ResumableAgent::from_manifest_id(&m.id));
             let confirmed =
                 known_session.is_some() && pgid.is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
-            let lookup =
-                force || !confirmed || resumable.is_some_and(ResumableAgent::fast_live_session);
-            let agent_session = if lookup {
-                group
-                    .zip(resumable)
-                    .map_or(LiveSession::Unknown, |(group, resumable)| {
-                        resumable.live_session(&group.pids)
-                    })
-            } else {
-                LiveSession::Unknown
-            };
-            let agent_args = if lookup {
-                group
-                    .zip(resumable)
-                    .and_then(|(group, resumable)| resumable.launch_args(&group.pids))
-            } else {
-                None
-            };
-            let live = if lookup {
-                match &agent_session {
+            let lookup = force || !confirmed;
+            let pids = group.map_or(&[][..], |group| &group.pids);
+            let obs = resumable
+                .map(|resumable| resumable.observe(pids, lookup, known_session.as_ref()))
+                .unwrap_or_default();
+            let live = if obs.refreshed {
+                match &obs.session {
                     LiveSession::Active(id) => Some(id),
                     LiveSession::None | LiveSession::Unknown => None,
                 }
@@ -535,12 +527,8 @@ impl Server {
                 (Some(_), Some(pgid)) => live_in.insert(id, pgid),
                 _ => live_in.remove(&id),
             };
-            let pids = group.map_or(&[][..], |group| &group.pids);
-            let conversation_title = resumable
-                .zip(live)
-                .and_then(|(resumable, session)| resumable.conversation_title(pids, session));
             let detection = match manifest {
-                Some(manifest) => match resumable.and_then(|r| r.live_status(pids)) {
+                Some(manifest) => match obs.status {
                     Some(state) => Detection {
                         state,
                         rule: (state != AgentState::Idle).then(|| "plugin".into()),
@@ -559,7 +547,7 @@ impl Server {
                 },
             };
             let agent = manifest.map(|m| m.id.clone());
-            let title = conversation_title.unwrap_or_else(|| terminal.title());
+            let title = obs.title.unwrap_or_else(|| terminal.title());
 
             let (status_changed, updated) = {
                 let mut inner = self.inner.lock().unwrap();
@@ -570,11 +558,11 @@ impl Server {
                     unix_millis(SystemTime::now()),
                 );
                 let resume_changed = if let Some(owner) = agent.clone()
-                    && (agent_session != LiveSession::Unknown || agent_args.is_some())
+                    && (obs.session != LiveSession::Unknown || obs.args.is_some())
                 {
                     inner
                         .state
-                        .set_agent_resume(id, owner, agent_session, agent_args)
+                        .set_agent_resume(id, owner, obs.session, obs.args)
                 } else {
                     false
                 };
