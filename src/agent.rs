@@ -1,7 +1,6 @@
 //! Agents whose conversations aterm can resume after a server restart.
 
 use std::fmt;
-use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -9,6 +8,7 @@ use serde::Serialize;
 use crate::agy;
 use crate::claude;
 use crate::opencode;
+use crate::paths;
 
 /// An agent conversation id: a UUID (Claude, agy) or an OpenCode id such as
 /// `ses_da31779aeffeoahL7CeyadTFj8` (`ses_`, 12 lowercase hex digits, 14
@@ -59,14 +59,6 @@ impl fmt::Display for SessionId {
     }
 }
 
-/// What aterm can observe of a pane whose foreground agent is being identified.
-pub struct LivePane<'a> {
-    /// Processes in the pane's foreground process group.
-    pub pids: &'a [i32],
-    pub window_title: &'a str,
-    pub cwd: Option<&'a Path>,
-}
-
 /// An agent that keeps per-conversation state aterm can resume.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumableAgent {
@@ -86,24 +78,25 @@ impl ResumableAgent {
         }
     }
 
-    /// The conversation the agent in `pane` is running right now.
-    pub fn live_session(self, pane: &LivePane) -> Option<SessionId> {
+    /// The conversation the agent process among `pids` is running right now.
+    pub fn live_session(self, pids: &[i32]) -> Option<SessionId> {
         match self {
-            Self::Claude => claude::live_session(&claude::config_dir(), pane.pids),
-            Self::Agy => agy::live_session(&agy::data_dir(), pane.pids),
-            Self::OpenCode => {
-                opencode::live_session(&opencode::database(), pane.window_title, pane.cwd)
-            }
+            Self::Claude => claude::live_session(&claude::config_dir(), pids),
+            Self::Agy => agy::live_session(&agy::data_dir(), pids),
+            Self::OpenCode => opencode::live_session(&paths::opencode_registry_dir(), pids),
         }
     }
 
-    /// The conversation's title, for agents that keep it out of the window
-    /// title. Claude sets the window title itself, so this is `None`.
-    pub fn conversation_title(self, session: &SessionId) -> Option<String> {
+    /// The title of `session`, which the agent process among `pids` is
+    /// running, for agents that keep it out of the window title. Claude sets
+    /// the window title itself, so this is `None`.
+    pub fn conversation_title(self, pids: &[i32], session: &SessionId) -> Option<String> {
         match self {
             Self::Claude => None,
             Self::Agy => agy::conversation_title(&agy::data_dir(), session),
-            Self::OpenCode => opencode::conversation_title(&opencode::database(), session),
+            Self::OpenCode => {
+                opencode::conversation_title(&paths::opencode_registry_dir(), pids, session)
+            }
         }
     }
 

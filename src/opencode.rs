@@ -1,96 +1,53 @@
 //! OpenCode sessions: which one a pane is running, and how to resume it.
 //!
-//! OpenCode keeps every session in `<data>/opencode.db` (table `session_v2`)
-//! and sets the window title of its TUI to `OC | <session title>`, following
-//! the focused tab. Neither the TUI nor its server records which session a
-//! process shows, so a pane's session is the one whose title and directory
-//! match the pane. The database is read with the `sqlite3` command line tool
-//! (read-only, safe beside the running server's WAL) instead of an embedded
-//! SQLite library.
+//! OpenCode records neither the session a TUI shows nor which TUI runs it.
+//! The `aterm-session` TUI plugin (`plugins/opencode/aterm-session`) publishes
+//! that as `<registry>/<pid>.json`, where the registry is
+//! [`crate::paths::opencode_registry_dir`] and the pid is the TUI's.
 
 use std::path::Path;
-use std::path::PathBuf;
-use std::process::Command;
-use std::process::Stdio;
+
+use serde::Deserialize;
 
 use crate::agent::SessionId;
 use crate::shell::shell_join;
 use crate::shell::shell_split;
 
-const TITLE_PREFIX: &str = "OC | ";
+/// What the plugin publishes for one OpenCode TUI.
+#[derive(Deserialize)]
+struct Entry {
+    /// `None` on the start screen, before any session exists.
+    #[serde(rename = "sessionId")]
+    session_id: Option<SessionId>,
 
-/// OpenCode's database: `$XDG_DATA_HOME/opencode/opencode.db`, else
-/// `~/.local/share/opencode/opencode.db`.
-pub fn database() -> PathBuf {
-    let data = match std::env::var_os("XDG_DATA_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => std::env::var_os("HOME")
-            .map_or_else(|| PathBuf::from("/"), PathBuf::from)
-            .join(".local/share"),
-    };
-    data.join("opencode/opencode.db")
+    /// `None` until OpenCode has titled the session.
+    title: Option<String>,
 }
 
-/// The session an OpenCode pane with window title `window_title` shows right
-/// now. `None` for an untitled session or the start screen, whose window
-/// title is plain `OpenCode`.
-///
-/// Sessions that share a title resolve to the one in `cwd`, else the most
-/// recently updated.
-pub fn live_session(db: &Path, window_title: &str, cwd: Option<&Path>) -> Option<SessionId> {
-    let title = window_title.strip_prefix(TITLE_PREFIX)?;
-    if title.is_empty() {
-        return None;
-    }
-    let rows = query(
-        db,
-        &format!(
-            "select id, directory from session_v2 where hex(title) = '{}' \
-             order by time_updated desc",
-            hex(title)
-        ),
-    )?;
-    let cwd = cwd.map(|cwd| cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()));
-    let in_cwd = |row: &&serde_json::Value| {
-        cwd.as_deref()
-            .is_some_and(|cwd| row["directory"].as_str().map(Path::new) == Some(cwd))
-    };
-    let row = rows.iter().find(in_cwd).or(rows.first())?;
-    SessionId::try_from(row["id"].as_str()?.to_owned()).ok()
+/// The entry of the OpenCode TUI among `pids`. `None` when the plugin is not
+/// installed or no TUI among `pids` has published one.
+fn entry(registry: &Path, pids: &[i32]) -> Option<Entry> {
+    pids.iter().find_map(|pid| {
+        let path = registry.join(format!("{pid}.json"));
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    })
 }
 
-/// The title of session `session`. `None` when it has none yet.
-pub fn conversation_title(db: &Path, session: &SessionId) -> Option<String> {
-    let rows = query(
-        db,
-        &format!("select title from session_v2 where id = '{session}'"),
-    )?;
-    let title = rows.first()?["title"].as_str()?.to_owned();
-    (!title.trim().is_empty()).then_some(title)
+/// The session the OpenCode TUI among `pids` shows right now. `None` on the
+/// start screen, or when the plugin is not installed.
+pub fn live_session(registry: &Path, pids: &[i32]) -> Option<SessionId> {
+    entry(registry, pids)?.session_id
 }
 
-/// Rows of `sql` against the database at `db`. `None` when `sqlite3` is
-/// missing, the database is unreadable or the output is not JSON.
-fn query(db: &Path, sql: &str) -> Option<Vec<serde_json::Value>> {
-    let output = Command::new("sqlite3")
-        .args(["-readonly", "-json", "-cmd", ".timeout 500"])
-        .arg(db)
-        .arg(sql)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    if output.stdout.iter().all(u8::is_ascii_whitespace) {
-        return Some(Vec::new());
-    }
-    serde_json::from_slice(&output.stdout).ok()
-}
-
-/// Upper-case hex of `text`, which is how SQLite's `hex()` renders a string,
-/// so a title can be compared without quoting it into SQL.
-fn hex(text: &str) -> String {
-    text.bytes().map(|byte| format!("{byte:02X}")).collect()
+/// The title of `session`, shown by the OpenCode TUI among `pids`. `None`
+/// until OpenCode has titled it, or when that TUI shows another session.
+pub fn conversation_title(registry: &Path, pids: &[i32], session: &SessionId) -> Option<String> {
+    let entry = entry(registry, pids)?;
+    entry
+        .session_id
+        .as_ref()
+        .filter(|shown| *shown == session)?;
+    entry.title
 }
 
 const CONVERSATION_FLAGS: [&str; 2] = ["c", "continue"];
@@ -201,72 +158,63 @@ mod tests {
         SessionId::try_from(id.to_owned()).unwrap()
     }
 
-    fn temp_db(test: &str, rows: &[(&str, &str, &str)]) -> PathBuf {
+    fn registry(test: &str, entries: &[(i32, &str)]) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("aterm-opencode-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let db = dir.join("opencode.db");
-        let mut sql = String::from(
-            "create table session_v2 (id text primary key, directory text not null, \
-             title text, time_updated integer not null);",
-        );
-        for (time, (id, directory, title)) in rows.iter().enumerate() {
-            sql += &format!(
-                "insert into session_v2 values ('{id}', '{directory}', '{}', {time});",
-                title.replace('\'', "''")
-            );
+        for (pid, json) in entries {
+            std::fs::write(dir.join(format!("{pid}.json")), json).unwrap();
         }
-        let status = Command::new("sqlite3").arg(&db).arg(sql).status().unwrap();
-        assert!(status.success());
-        db
+        dir
     }
 
     #[test]
-    fn live_session_follows_the_window_title() {
-        let title = "it's \"quoted\"; drop table x -- café";
-        let db = temp_db(
+    fn live_session_reads_the_entry_of_a_pid_in_the_group() {
+        let dir = registry(
+            "live",
+            &[
+                (10, &format!(r#"{{"sessionId":"{A}","title":"Fix bug"}}"#)),
+                (11, &format!(r#"{{"sessionId":"{B}","title":"Fix bug"}}"#)),
+                (12, r#"{"sessionId":null,"title":null}"#),
+            ],
+        );
+
+        assert_eq!(live_session(&dir, &[1, 10, 2]), Some(id(A)));
+        assert_eq!(live_session(&dir, &[11]), Some(id(B)));
+        assert_eq!(live_session(&dir, &[12]), None);
+        assert_eq!(live_session(&dir, &[99]), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_session_ignores_an_entry_with_an_invalid_id() {
+        let dir = registry(
+            "invalid",
+            &[(10, r#"{"sessionId":"../../x","title":null}"#)],
+        );
+
+        assert_eq!(live_session(&dir, &[10]), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conversation_title_belongs_to_the_session_the_tui_shows() {
+        let dir = registry(
             "title",
             &[
-                (A, "/work/a", title),
-                (B, "/work/b", "Other"),
-                ("ses_000000000000000000000000ab", "/work/a", ""),
+                (10, &format!(r#"{{"sessionId":"{A}","title":"Fix bug"}}"#)),
+                (11, &format!(r#"{{"sessionId":"{B}","title":null}}"#)),
             ],
         );
 
         assert_eq!(
-            live_session(&db, &format!("OC | {title}"), None),
-            Some(id(A))
+            conversation_title(&dir, &[10], &id(A)).as_deref(),
+            Some("Fix bug")
         );
-        assert_eq!(live_session(&db, "OC | Other", None), Some(id(B)));
-        assert_eq!(live_session(&db, "OC | Missing", None), None);
-        assert_eq!(live_session(&db, "OpenCode", None), None);
-        assert_eq!(live_session(&db, "OC | ", None), None);
-        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn live_session_prefers_the_panes_directory_over_recency() {
-        let db = temp_db("cwd", &[(A, "/work/a", "Same"), (B, "/work/b", "Same")]);
-
-        assert_eq!(
-            live_session(&db, "OC | Same", Some(Path::new("/work/a"))),
-            Some(id(A))
-        );
-        assert_eq!(
-            live_session(&db, "OC | Same", Some(Path::new("/work/c"))),
-            Some(id(B))
-        );
-        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn conversation_title_reads_the_session_row() {
-        let db = temp_db("conv", &[(A, "/work/a", "Fix bug"), (B, "/work/a", "")]);
-
-        assert_eq!(conversation_title(&db, &id(A)).as_deref(), Some("Fix bug"));
-        assert_eq!(conversation_title(&db, &id(B)), None);
-        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+        assert_eq!(conversation_title(&dir, &[10], &id(B)), None);
+        assert_eq!(conversation_title(&dir, &[11], &id(B)), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
