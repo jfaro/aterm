@@ -485,6 +485,7 @@ mod tests {
             folder: None,
             archived: false,
             agent_session: None,
+            agent_args: None,
         }
     }
 

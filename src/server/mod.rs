@@ -236,6 +236,7 @@ impl Server {
             folder: params.folder,
             archived: false,
             agent_session: None,
+            agent_args: None,
         };
         inner.state.insert(info.clone());
         inner.runtimes.insert(id, runtime);
@@ -508,6 +509,13 @@ impl Server {
             } else {
                 None
             };
+            let agent_args = if lookup {
+                group
+                    .zip(resumable)
+                    .and_then(|(group, resumable)| resumable.launch_args(&group.pids))
+            } else {
+                None
+            };
             let live = if lookup {
                 agent_session.as_ref()
             } else {
@@ -546,7 +554,9 @@ impl Server {
                     unix_millis(SystemTime::now()),
                 );
                 if let Some((owner, session)) = agent.clone().zip(agent_session) {
-                    inner.state.set_agent_session(id, owner, session);
+                    inner
+                        .state
+                        .set_agent_session(id, owner, session, agent_args);
                 }
                 if let Some(cwd) = live_cwd {
                     inner.state.set_cwd(id, cwd);
@@ -631,8 +641,13 @@ impl Server {
                 .agent
                 .as_deref()
                 .and_then(ResumableAgent::from_manifest_id);
-            let restore_line = resumable
-                .map(|agent| agent.restore_command(pane.agent_session.as_ref(), &pane.command));
+            let restore_line = resumable.map(|agent| {
+                agent.restore_command(
+                    pane.agent_session.as_ref(),
+                    &pane.command,
+                    pane.agent_args.as_deref(),
+                )
+            });
 
             let id = inner.state.allocate_id();
             let runtime = match PaneRuntime::spawn(SpawnSpec {
@@ -666,10 +681,13 @@ impl Server {
                 folder,
                 archived: pane.archived,
                 agent_session: None,
+                agent_args: None,
             };
             inner.state.insert(info);
             if let (Some(agent), Some(session)) = (pane.agent, pane.agent_session) {
-                inner.state.set_agent_session(id, agent, session);
+                inner
+                    .state
+                    .set_agent_session(id, agent, session, pane.agent_args);
             }
             inner.runtimes.insert(id, runtime);
         }

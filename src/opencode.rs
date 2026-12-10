@@ -22,6 +22,9 @@ struct Entry {
 
     /// `None` until OpenCode has titled the session.
     title: Option<String>,
+
+    /// Command line arguments of the TUI process.
+    args: Option<Vec<String>>,
 }
 
 /// The entry of the OpenCode TUI among `pids`. `None` when the plugin is not
@@ -37,6 +40,11 @@ fn entry(registry: &Path, pids: &[i32]) -> Option<Entry> {
 /// start screen, or when the plugin is not installed.
 pub fn live_session(registry: &Path, pids: &[i32]) -> Option<SessionId> {
     entry(registry, pids)?.session_id
+}
+
+/// The arguments the OpenCode TUI among `pids` was launched with.
+pub fn launch_args(registry: &Path, pids: &[i32]) -> Option<Vec<String>> {
+    entry(registry, pids)?.args
 }
 
 /// The title of `session`, shown by the OpenCode TUI among `pids`. `None`
@@ -77,16 +85,24 @@ const SUBCOMMANDS: [&str; 16] = [
 
 /// Command that brings back an OpenCode pane's own session.
 ///
-/// The launch flags in `pane_command` are kept, minus any that select a
-/// session or carry a prompt. A `pane_command` that is not an `opencode` TUI
-/// launch (such as `shell`, when `opencode` was typed into a shell) restores
-/// plain `opencode`.
+/// The launch flags are kept, minus any that select a session or carry a
+/// prompt. They come from `launch_args`, as the TUI reported them, else from
+/// `pane_command`. A `pane_command` that is not an `opencode` TUI launch
+/// (such as `shell`, when `opencode` was typed into a shell) restores plain
+/// `opencode`.
 ///
 /// - Known id: `-s` it, keeping the same id.
 /// - Otherwise no session flag: `--continue` would match another pane's
 ///   session in the same project and hijack it.
-pub fn restore_command(session: Option<&SessionId>, pane_command: &str) -> String {
-    let mut argv = launch_argv(pane_command);
+pub fn restore_command(
+    session: Option<&SessionId>,
+    pane_command: &str,
+    launch_args: Option<&[String]>,
+) -> String {
+    let mut argv = match launch_args {
+        Some(args) => launch_flags("opencode", args),
+        None => launch_argv(pane_command),
+    };
     if let Some(id) = session {
         argv.insert(1, "-s".to_owned());
         argv.insert(2, id.to_string());
@@ -105,8 +121,13 @@ fn launch_argv(pane_command: &str) -> Vec<String> {
     if Path::new(program).file_name() != Some("opencode".as_ref()) {
         return plain();
     }
+    launch_flags(program, args)
+}
 
-    let mut argv = vec![program.clone()];
+/// `program` with the launch flags among `args` that survive a restore.
+fn launch_flags(program: &str, args: &[String]) -> Vec<String> {
+    let plain = || vec!["opencode".to_owned()];
+    let mut argv = vec![program.to_owned()];
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         if arg == "--" {
@@ -174,7 +195,10 @@ mod tests {
         let dir = registry(
             "live",
             &[
-                (10, &format!(r#"{{"sessionId":"{A}","title":"Fix bug"}}"#)),
+                (
+                    10,
+                    &format!(r#"{{"sessionId":"{A}","title":"Fix bug","args":["--auto"]}}"#),
+                ),
                 (11, &format!(r#"{{"sessionId":"{B}","title":"Fix bug"}}"#)),
                 (12, r#"{"sessionId":null,"title":null}"#),
             ],
@@ -184,6 +208,8 @@ mod tests {
         assert_eq!(live_session(&dir, &[11]), Some(id(B)));
         assert_eq!(live_session(&dir, &[12]), None);
         assert_eq!(live_session(&dir, &[99]), None);
+        assert_eq!(launch_args(&dir, &[10]), Some(vec!["--auto".to_owned()]));
+        assert_eq!(launch_args(&dir, &[11]), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -222,9 +248,24 @@ mod tests {
         assert_eq!(
             restore_command(
                 Some(&id(A)),
-                "opencode --standalone --auto --server http://h:1"
+                "opencode --standalone --auto --server http://h:1",
+                None
             ),
             format!("opencode -s {A} --standalone --auto --server http://h:1")
+        );
+    }
+
+    #[test]
+    fn restore_prefers_the_flags_the_tui_reported_over_the_pane_command() {
+        let args = ["--standalone", "-c", "--model=x", "/work/my repo"].map(str::to_owned);
+
+        assert_eq!(
+            restore_command(Some(&id(A)), "shell", Some(&args)),
+            format!("opencode -s {A} --standalone --model=x '/work/my repo'")
+        );
+        assert_eq!(
+            restore_command(Some(&id(A)), "opencode --auto", Some(&[])),
+            format!("opencode -s {A}")
         );
     }
 
@@ -239,7 +280,7 @@ mod tests {
             "opencode -p hi --auto",
         ] {
             assert_eq!(
-                restore_command(Some(&id(A)), command),
+                restore_command(Some(&id(A)), command, None),
                 format!("opencode -s {A} --auto"),
                 "{command}"
             );
@@ -249,10 +290,10 @@ mod tests {
     #[test]
     fn restore_without_a_session_never_continues() {
         assert_eq!(
-            restore_command(None, "opencode -c --auto"),
+            restore_command(None, "opencode -c --auto", None),
             "opencode --auto"
         );
-        assert_eq!(restore_command(None, "shell"), "opencode");
+        assert_eq!(restore_command(None, "shell", None), "opencode");
     }
 
     #[test]
@@ -265,7 +306,7 @@ mod tests {
             "FOO=1 opencode",
         ] {
             assert_eq!(
-                restore_command(Some(&id(A)), command),
+                restore_command(Some(&id(A)), command, None),
                 format!("opencode -s {A}"),
                 "{command}"
             );
@@ -275,7 +316,7 @@ mod tests {
     #[test]
     fn restore_keeps_the_start_directory() {
         assert_eq!(
-            restore_command(Some(&id(A)), "opencode '/work/my repo' --auto"),
+            restore_command(Some(&id(A)), "opencode '/work/my repo' --auto", None),
             format!("opencode -s {A} '/work/my repo' --auto")
         );
     }

@@ -152,6 +152,7 @@ mod tests {
                     .try_into()
                     .unwrap(),
             ),
+            agent_args: Some(vec!["--auto".into()]),
         }
     }
 
@@ -172,12 +173,14 @@ mod tests {
         let old_pane = old["panes"][0].as_object_mut().unwrap();
         old_pane.remove("archived");
         old_pane.remove("agent_session");
+        old_pane.remove("agent_args");
         std::fs::write(&path, old.to_string()).unwrap();
         let loaded = load(&path).unwrap();
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!loaded.panes[0].archived);
         assert_eq!(loaded.panes[0].agent_session, None);
+        assert_eq!(loaded.panes[0].agent_args, None);
     }
 
     #[test]

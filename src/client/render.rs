@@ -639,6 +639,7 @@ mod tests {
             folder,
             archived: false,
             agent_session: None,
+            agent_args: None,
         };
         let folder = |id, name: &str| FolderInfo {
             id,
@@ -694,6 +695,7 @@ mod tests {
             folder: None,
             archived,
             agent_session: None,
+            agent_args: None,
         };
         let mut view = View::new(super::super::view::Sidebar::default());
         view.set_panes(

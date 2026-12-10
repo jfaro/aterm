@@ -269,9 +269,21 @@ impl AppState {
 
     /// Keeps the last conversation seen, so a pane whose agent has exited or
     /// whose session record is briefly unreadable still restores it.
-    pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: SessionId) {
+    ///
+    /// `args` replace the saved launch arguments only when the agent reports
+    /// them, since they hold for the whole process.
+    pub fn set_agent_session(
+        &mut self,
+        id: PaneId,
+        agent: String,
+        session: SessionId,
+        args: Option<Vec<String>>,
+    ) {
         if let Some(pane) = self.panes.get_mut(&id) {
             pane.agent_session = Some(session);
+            if args.is_some() {
+                pane.agent_args = args;
+            }
             self.session_owners.insert(id, agent);
         }
     }
@@ -288,6 +300,7 @@ impl AppState {
             self.session_owners.remove(&id);
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.agent_session = None;
+                pane.agent_args = None;
             }
         }
     }
@@ -395,6 +408,7 @@ mod tests {
             folder: None,
             archived: false,
             agent_session: None,
+            agent_args: None,
         }
     }
 
@@ -409,7 +423,7 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_session(1, "claude".into(), session.clone());
+        state.set_agent_session(1, "claude".into(), session.clone(), None);
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
         assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
@@ -429,7 +443,7 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_session(1, "claude".into(), session);
+        state.set_agent_session(1, "claude".into(), session, None);
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
 
         assert_eq!(state.get(1).unwrap().agent, None);

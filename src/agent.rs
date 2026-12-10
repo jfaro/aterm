@@ -100,14 +100,30 @@ impl ResumableAgent {
         }
     }
 
+    /// The arguments the agent process among `pids` was launched with, for
+    /// agents that report them, so a pane started from a shell restores with
+    /// the same flags.
+    pub fn launch_args(self, pids: &[i32]) -> Option<Vec<String>> {
+        match self {
+            Self::Claude | Self::Agy => None,
+            Self::OpenCode => opencode::launch_args(&paths::opencode_registry_dir(), pids),
+        }
+    }
+
     /// Command that brings back a pane's own conversation.
     ///
-    /// `pane_command` is how the pane was launched; `agy` and `opencode` keep its flags.
-    pub fn restore_command(self, session: Option<&SessionId>, pane_command: &str) -> String {
+    /// `pane_command` is how the pane was launched and `launch_args` what
+    /// [`Self::launch_args`] reported; `agy` and `opencode` keep their flags.
+    pub fn restore_command(
+        self,
+        session: Option<&SessionId>,
+        pane_command: &str,
+        launch_args: Option<&[String]>,
+    ) -> String {
         match self {
             Self::Claude => claude::restore_command(&claude::config_dir(), session),
             Self::Agy => agy::restore_command(&agy::data_dir(), session, pane_command),
-            Self::OpenCode => opencode::restore_command(session, pane_command),
+            Self::OpenCode => opencode::restore_command(session, pane_command, launch_args),
         }
     }
 }
