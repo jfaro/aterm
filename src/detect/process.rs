@@ -84,16 +84,22 @@ fn parse_ps(comm_output: &str, args_output: &str) -> HashMap<i32, ProcessGroup> 
         let group = groups.entry(pgid).or_default();
         group.pids.push(pid);
 
-        let full_args = args_by_pid.get(&pid).copied().unwrap_or("");
-        let tail = tail_after_executable(comm, full_args);
-        let tail_tokens: Vec<&str> = tail.split_whitespace().collect();
         let base = executable_basename(comm);
+        let tail_owned: Vec<String>;
+        let tail_tokens: Vec<&str> = match proc_cmdline_args(pid) {
+            Some(argv) => {
+                tail_owned = argv;
+                tail_owned.iter().map(String::as_str).collect()
+            }
+            None => {
+                let full_args = args_by_pid.get(&pid).copied().unwrap_or("");
+                tail_after_executable(comm, full_args)
+                    .split_whitespace()
+                    .collect()
+            }
+        };
 
-        if base == "opencode"
-            && tail_tokens
-                .first()
-                .is_some_and(|tok| opencode::is_subcommand_token(tok))
-        {
+        if base == "opencode" && opencode::is_subcommand_after_global_flags(&tail_tokens) {
             continue;
         }
 
@@ -108,6 +114,24 @@ fn parse_ps(comm_output: &str, args_output: &str) -> HashMap<i32, ProcessGroup> 
     groups
 }
 
+/// On Linux, `/proc/<pid>/cmdline` gives NUL-separated argv, avoiding any
+/// whitespace ambiguity for executable paths or arguments containing spaces.
+#[cfg(target_os = "linux")]
+fn proc_cmdline_args(pid: i32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut parts = raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned());
+    parts.next()?;
+    Some(parts.collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_cmdline_args(_pid: i32) -> Option<Vec<String>> {
+    None
+}
+
 fn executable_basename(comm: &str) -> &str {
     let base = Path::new(comm)
         .file_name()
@@ -117,25 +141,37 @@ fn executable_basename(comm: &str) -> &str {
 }
 
 fn tail_after_executable<'a>(comm: &str, full_args: &'a str) -> &'a str {
-    if let Some(rest) = full_args.strip_prefix(comm)
+    let clean_comm = comm.strip_prefix('-').unwrap_or(comm);
+    let clean_args = full_args.strip_prefix('-').unwrap_or(full_args);
+    if let Some(rest) = clean_args.strip_prefix(clean_comm)
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
         return rest.trim_start();
     }
-    // On Linux, `comm` is a basename (e.g. `opencode`) while `args` may begin
-    // with a full path containing spaces (`/opt/With Spaces/opencode serve`).
-    let base = executable_basename(comm);
-    let needle = format!("/{base}");
-    let mut offset = 0;
-    while let Some(pos) = full_args[offset..].find(&needle) {
-        let after = offset + pos + needle.len();
-        let rest = &full_args[after..];
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            return rest.trim_start();
+    // When `comm` is a basename and `args` begins with a path containing spaces
+    // (such as `/opt/With Spaces/opencode serve`), take the last `/{base}`
+    // before any flag token so directories ending in `/{base} ` do not misfire.
+    if clean_args.starts_with('/') || clean_args.starts_with("./") || clean_args.starts_with("../")
+    {
+        let base = executable_basename(comm);
+        let needle = format!("/{base}");
+        let search_end = clean_args.find(" -").unwrap_or(clean_args.len());
+        let prefix = &clean_args[..search_end];
+        let mut last_match = None;
+        let mut offset = 0;
+        while let Some(pos) = prefix[offset..].find(&needle) {
+            let after = offset + pos + needle.len();
+            let rest = &clean_args[after..];
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                last_match = Some(rest.trim_start());
+            }
+            offset = after;
         }
-        offset = after;
+        if let Some(tail) = last_match {
+            return tail;
+        }
     }
-    full_args
+    clean_args
         .split_once(char::is_whitespace)
         .map_or("", |(_, rest)| rest.trim_start())
 }
@@ -168,6 +204,11 @@ mod tests {
             "  30 301 S+   /Users/me/Application Support/dx/opencode\n",
             "  40 401 S+   opencode\n",
             "  50 501 S+   /Users/me/Application Support/dx/opencode\n",
+            "  60 601 S+   opencode\n",
+            "  70 701 S+   node\n",
+            "  80 801 S+   bash\n",
+            "  90 901 S+   opencode\n",
+            " 100 1001 S+  /Users/me/Application Support/dx/opencode\n",
         );
         let args = concat!(
             "  101 /Users/me/My App Dir/opencode -s old\n",
@@ -176,6 +217,11 @@ mod tests {
             "  301 /Users/me/Application Support/dx/opencode serve --port 49500\n",
             "  401 /opt/With Spaces/opencode serve --port 49501\n",
             "  501 /Users/me/Application Support/dx/opencode --prompt please run tests\n",
+            "  601 /opt/opencode dev/opencode serve --port 49502\n",
+            "  701 /opt/node tools/node /opt/bin/codex\n",
+            "  801 -bash /opt/bin/codex /bin/bash\n",
+            "  901 oc --prompt /tmp/opencode serve\n",
+            " 1001 /Users/me/Application Support/dx/opencode --print-logs serve --port 49503\n",
         );
         let groups = parse_ps(comm, args);
         assert_eq!(groups[&10].pids, vec![102]);
@@ -187,5 +233,10 @@ mod tests {
             groups[&50].names,
             vec!["/Users/me/Application Support/dx/opencode"]
         );
+        assert!(groups[&60].names.is_empty());
+        assert_eq!(groups[&70].names, vec!["node", "/opt/bin/codex"]);
+        assert_eq!(groups[&80].names, vec!["bash", "/opt/bin/codex"]);
+        assert_eq!(groups[&90].names, vec!["opencode"]);
+        assert!(groups[&100].names.is_empty());
     }
 }

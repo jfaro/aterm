@@ -10,7 +10,7 @@ const CONVERSATION_FLAGS = new Set(["c", "continue"])
 const CONVERSATION_VALUE_FLAGS = new Set(["s", "session", "p", "prompt"])
 const KEPT_VALUE_FLAGS = new Set(["server", "log-level", "completions"])
 const STATUS_EVENTS = [
-  "session.updated",
+  "session.renamed",
   "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
@@ -27,8 +27,8 @@ function stripUrlCredentials(url) {
   if (schemeEnd === -1) return url
   const authorityStart = schemeEnd + 3
   const rest = url.slice(authorityStart)
-  const slash = rest.indexOf("/")
-  const authority = slash === -1 ? rest : rest.slice(0, slash)
+  const delim = rest.search(/[/?#]/)
+  const authority = delim === -1 ? rest : rest.slice(0, delim)
   const at = authority.lastIndexOf("@")
   if (at === -1) return url
   return url.slice(0, authorityStart) + rest.slice(at + 1)
@@ -39,8 +39,8 @@ function sanitizeLaunchArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
     if (arg === "--") break
-    if (arg.startsWith("-")) {
-      const raw = arg.startsWith("--") ? arg.slice(2) : arg.slice(1)
+    if (arg.startsWith("--")) {
+      const raw = arg.slice(2)
       const eq = raw.indexOf("=")
       const name = eq === -1 ? raw : raw.slice(0, eq)
       const hasValue = eq !== -1
@@ -59,6 +59,31 @@ function sanitizeLaunchArgs(argv) {
         const value = argv[++i]
         out.push(name === "server" ? stripUrlCredentials(value) : value)
       }
+      continue
+    }
+    if (arg.startsWith("-") && arg.length > 1) {
+      const eq = arg.indexOf("=")
+      if (eq !== -1) {
+        const name = arg.slice(1, eq)
+        if (CONVERSATION_FLAGS.has(name) || CONVERSATION_VALUE_FLAGS.has(name)) continue
+        out.push(arg)
+        continue
+      }
+      // Handle single and bundled short flags such as `-c`, `-p`, `-cp`, `-cs`.
+      let kept = ""
+      let consumedNext = false
+      for (let j = 1; j < arg.length; j++) {
+        const ch = arg[j]
+        if (CONVERSATION_FLAGS.has(ch)) continue
+        if (CONVERSATION_VALUE_FLAGS.has(ch)) {
+          // Remaining chars in this token are an attached value; otherwise next argv is the value.
+          if (j === arg.length - 1 && i + 1 < argv.length) consumedNext = true
+          break
+        }
+        kept += ch
+      }
+      if (kept.length > 0) out.push(`-${kept}`)
+      if (consumedNext) i++
       continue
     }
     // OpenCode already chdir'd to the positional directory, so replace a

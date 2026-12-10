@@ -257,19 +257,19 @@ impl AppState {
         Some(pane)
     }
 
-    /// Every pane in sidebar order, as written to the session file. A shell
-    /// pane or direct agent command pane whose agent is not currently detected
-    /// keeps naming the agent that owns its saved conversation, so restore
-    /// resumes that session rather than dropping it or replaying `-p`.
+    /// Every pane in sidebar order, as written to the session file. A direct
+    /// agent command pane keeps naming its owning agent even if temporarily
+    /// undetected, and a shell pane keeps naming its owning agent when it has
+    /// a saved conversation to resume.
     pub fn list_for_save(&self) -> Vec<PaneInfo> {
         let mut panes = self.list();
-        for pane in panes
-            .iter_mut()
-            .filter(|pane| pane.agent.is_none() && pane.agent_session.is_some())
-        {
-            if let Some(owner) = self.resume_owners.get(&pane.id)
-                && (pane.command == "shell" || program_name(&pane.command) == *owner)
-            {
+        for pane in panes.iter_mut().filter(|pane| pane.agent.is_none()) {
+            let Some(owner) = self.resume_owners.get(&pane.id) else {
+                continue;
+            };
+            let is_direct_owner =
+                command_program_basename(&pane.command).as_deref() == Some(owner.as_str());
+            if is_direct_owner || (pane.command == "shell" && pane.agent_session.is_some()) {
                 pane.agent = Some(owner.clone());
             }
         }
@@ -399,6 +399,17 @@ pub fn auto_label(title: &str, agent: Option<&str>, command: &str, cwd: &str) ->
     format!("{agent} ({dir})")
 }
 
+/// Basename of the program in a shell-quoted command line, e.g. `opencode`
+/// for `'/Users/me/Application Support/dx/bin/opencode' -p 'hi'`.
+fn command_program_basename(command: &str) -> Option<String> {
+    let words = crate::shell::shell_split(command)?;
+    let first = words.first()?;
+    Path::new(first)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
 /// Basename of the program in a command line, e.g. `claude` for
 /// `/opt/bin/claude --resume`.
 pub fn program_name(command: &str) -> String {
@@ -480,8 +491,11 @@ mod tests {
         bash_pane.command = "bash".into();
         state.insert(bash_pane);
         let mut direct_pane = pane(3);
-        direct_pane.command = "opencode -p 'hello'".into();
+        direct_pane.command = "'/Users/me/Application Support/dx/bin/opencode' -p 'hello'".into();
         state.insert(direct_pane);
+        let mut sessionless_direct = pane(4);
+        sessionless_direct.command = "opencode -p 'hello' --auto".into();
+        state.insert(sessionless_direct);
 
         let claude_session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
@@ -504,11 +518,20 @@ mod tests {
             Some(vec![]),
         );
         state.apply_detection(3, None, detection(AgentState::Unknown), 1);
+        state.apply_detection(4, Some("opencode".into()), detection(AgentState::Idle), 0);
+        state.set_agent_resume(
+            4,
+            "opencode".into(),
+            LiveSession::None,
+            Some(vec!["--auto".into()]),
+        );
+        state.apply_detection(4, None, detection(AgentState::Unknown), 1);
 
         let saved = state.list_for_save();
         assert_eq!(saved[0].agent.as_deref(), Some("claude"));
         assert_eq!(saved[1].agent, None);
         assert_eq!(saved[2].agent.as_deref(), Some("opencode"));
+        assert_eq!(saved[3].agent.as_deref(), Some("opencode"));
     }
 
     #[test]

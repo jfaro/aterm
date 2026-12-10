@@ -512,21 +512,21 @@ impl Server {
                 known_session.is_some() && pgid.is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
             let lookup = force || !confirmed;
             let pids = group.map_or(&[][..], |group| &group.pids);
-            let obs = resumable
-                .map(|resumable| resumable.observe(pids, lookup, known_session.as_ref()))
-                .unwrap_or_default();
-            let live = if obs.refreshed {
-                match &obs.session {
+            let obs =
+                resumable.map(|resumable| resumable.observe(pids, lookup, known_session.as_ref()));
+            let live = match &obs {
+                Some(obs) if obs.refreshed => match &obs.session {
                     LiveSession::Active(id) => Some(id),
                     LiveSession::None | LiveSession::Unknown => None,
-                }
-            } else {
-                known_session.as_ref()
+                },
+                Some(_) => known_session.as_ref(),
+                None => None,
             };
             match (live, pgid) {
                 (Some(_), Some(pgid)) => live_in.insert(id, pgid),
                 _ => live_in.remove(&id),
             };
+            let obs = obs.unwrap_or_default();
             let detection = match manifest {
                 Some(manifest) => match obs.status {
                     Some(state) => Detection {
@@ -691,9 +691,7 @@ impl Server {
                 agent_args: None,
             };
             inner.state.insert(info);
-            if let Some(agent) = pane.agent
-                && (pane.agent_session.is_some() || pane.agent_args.is_some())
-            {
+            if let Some(agent) = pane.agent {
                 let session = pane
                     .agent_session
                     .map_or(LiveSession::Unknown, LiveSession::Active);

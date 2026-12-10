@@ -58,7 +58,7 @@ pub fn observe(registry: &Path, pids: &[i32]) -> Option<Observation> {
         LiveSession::Active(_) => entry.title,
         LiveSession::None | LiveSession::Unknown => None,
     };
-    let args = entry.args.map(|args| sanitize_flags(&args));
+    let args = entry.args.map(|args| sanitize_flags(&args, true));
     let status = match entry.status.as_deref() {
         Some("working") => Some(AgentState::Working),
         Some("blocked") => Some(AgentState::Blocked),
@@ -137,14 +137,37 @@ const SUBCOMMANDS: [&str; 19] = [
     "serve",
 ];
 
-/// Whether `first_arg` (the token immediately following the `opencode`
-/// executable) names a non-TUI subcommand such as `serve` or `run`.
+const GLOBAL_BOOL_FLAGS: [&str; 2] = ["print-logs", "wizard"];
+
+const GLOBAL_VALUE_FLAGS: [&str; 2] = ["log-level", "completions"];
+
+/// Whether `tokens` (the arguments after the `opencode` executable) invoke a
+/// non-TUI subcommand such as `serve` or `run`.
 ///
-/// Only the leading token is checked because `ps` flattens argv on whitespace,
-/// so scanning past value flags like `--prompt "please run tests"` would
-/// misread prompt words as subcommands.
-pub fn is_subcommand_token(first_arg: &str) -> bool {
-    SUBCOMMANDS.contains(&first_arg)
+/// Only known non-prompt global flags are skipped before checking
+/// `SUBCOMMANDS`, because `ps` flattens argv on whitespace and scanning past
+/// `--prompt "please run tests"` would misread prompt words as subcommands.
+pub fn is_subcommand_after_global_flags(tokens: &[&str]) -> bool {
+    let mut iter = tokens.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return false;
+        }
+        let Some(name) = flag_name(arg) else {
+            return SUBCOMMANDS.contains(&arg);
+        };
+        if GLOBAL_BOOL_FLAGS.contains(&name) {
+            continue;
+        }
+        if GLOBAL_VALUE_FLAGS.contains(&name) {
+            if !arg.contains('=') {
+                iter.next();
+            }
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 /// Command that brings back an OpenCode pane's own session.
@@ -165,7 +188,7 @@ pub fn restore_command(
 ) -> String {
     let program = opencode_program(pane_command);
     let mut argv = match launch_args {
-        Some(args) => launch_flags(&program, args),
+        Some(args) => launch_flags(&program, args, true),
         None => launch_argv(pane_command),
     };
     if let Some(id) = session {
@@ -202,57 +225,99 @@ fn launch_argv(pane_command: &str) -> Vec<String> {
         return plain();
     }
     let program = opencode_program(pane_command);
-    launch_flags(&program, args)
+    // Without plugin `launch_args`, `pane.cwd` already reflects OpenCode's live
+    // cwd, so replaying a relative positional directory would double it.
+    launch_flags(&program, args, false)
 }
 
 /// `program` with the launch flags among `args` that survive a restore.
-fn launch_flags(program: &str, args: &[String]) -> Vec<String> {
+fn launch_flags(program: &str, args: &[String], keep_relative_dirs: bool) -> Vec<String> {
     let mut argv = vec![program.to_owned()];
-    argv.extend(sanitize_flags(args));
+    argv.extend(sanitize_flags(args, keep_relative_dirs));
     argv
 }
 
-/// Strips session/prompt flags, subcommands, and URL credentials from `args`.
-fn sanitize_flags(args: &[String]) -> Vec<String> {
+/// Strips session/prompt flags (including bundled short flags such as `-cp`
+/// and `-cs`), subcommands, and URL credentials from `args`.
+fn sanitize_flags(args: &[String], keep_relative_dirs: bool) -> Vec<String> {
     let mut kept = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--" {
             break;
         }
-        let Some(name) = flag_name(arg) else {
-            if SUBCOMMANDS.contains(&arg.as_str()) {
-                return Vec::new();
+        if let Some(rest) = arg.strip_prefix("--") {
+            let (name, has_value) = match rest.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (rest, false),
+            };
+            if CONVERSATION_FLAGS.contains(&name) {
+                continue;
+            }
+            if CONVERSATION_VALUE_FLAGS.contains(&name) {
+                if !has_value {
+                    iter.next();
+                }
+                continue;
+            }
+            if name == "server" && has_value {
+                if let Some((prefix, url)) = arg.split_once('=') {
+                    kept.push(format!("{prefix}={}", strip_url_credentials(url)));
+                }
+                continue;
             }
             kept.push(arg.clone());
-            continue;
-        };
-        let has_value = arg.contains('=');
-        if CONVERSATION_FLAGS.contains(&name) {
+            if !has_value
+                && KEPT_VALUE_FLAGS.contains(&name)
+                && let Some(value) = iter.next()
+            {
+                if name == "server" {
+                    kept.push(strip_url_credentials(value));
+                } else {
+                    kept.push(value.clone());
+                }
+            }
             continue;
         }
-        if CONVERSATION_VALUE_FLAGS.contains(&name) {
-            if !has_value {
+        if let Some(short) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+            if let Some((name, _)) = short.split_once('=') {
+                if CONVERSATION_FLAGS.contains(&name) || CONVERSATION_VALUE_FLAGS.contains(&name) {
+                    continue;
+                }
+                kept.push(arg.clone());
+                continue;
+            }
+            // Handle single and bundled short flags such as `-c`, `-p`, `-cp`, `-cs`.
+            let mut remaining = String::new();
+            let mut consume_next = false;
+            let mut chars = short.chars().peekable();
+            while let Some(ch) = chars.next() {
+                let mut buf = [0u8; 4];
+                let name: &str = ch.encode_utf8(&mut buf);
+                if CONVERSATION_FLAGS.contains(&name) {
+                    continue;
+                }
+                if CONVERSATION_VALUE_FLAGS.contains(&name) {
+                    if chars.peek().is_none() {
+                        consume_next = true;
+                    }
+                    break;
+                }
+                remaining.push(ch);
+            }
+            if !remaining.is_empty() {
+                kept.push(format!("-{remaining}"));
+            }
+            if consume_next {
                 iter.next();
             }
             continue;
         }
-        if name == "server" && has_value {
-            if let Some((prefix, url)) = arg.split_once('=') {
-                kept.push(format!("{prefix}={}", strip_url_credentials(url)));
-            }
-            continue;
+        if SUBCOMMANDS.contains(&arg.as_str()) {
+            return Vec::new();
         }
-        kept.push(arg.clone());
-        if !has_value
-            && KEPT_VALUE_FLAGS.contains(&name)
-            && let Some(value) = iter.next()
-        {
-            if name == "server" {
-                kept.push(strip_url_credentials(value));
-            } else {
-                kept.push(value.clone());
-            }
+        if keep_relative_dirs || Path::new(arg).is_absolute() {
+            kept.push(arg.clone());
         }
     }
     kept
@@ -265,7 +330,7 @@ fn strip_url_credentials(url: &str) -> String {
     };
     let authority_start = scheme_end + 3;
     let rest = &url[authority_start..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let Some(at) = authority.rfind('@') else {
         return url.to_owned();
@@ -365,7 +430,7 @@ mod tests {
             "sanitize",
             &[(
                 10,
-                r#"{"sessionId":null,"args":["--auto","-p","secret","--server","http://user:pw@127.0.0.1:49374/api"]}"#,
+                r#"{"sessionId":null,"args":["--auto","-p","secret","-cp","bundled","--server","http://user:pw@127.0.0.1:49374?user=a@b","--server=http://127.0.0.1:49374#a@b"]}"#,
             )],
         );
 
@@ -375,7 +440,8 @@ mod tests {
             Some(vec![
                 "--auto".to_owned(),
                 "--server".to_owned(),
-                "http://127.0.0.1:49374/api".to_owned(),
+                "http://127.0.0.1:49374?user=a@b".to_owned(),
+                "--server=http://127.0.0.1:49374#a@b".to_owned(),
             ])
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -395,13 +461,46 @@ mod tests {
     }
 
     #[test]
-    fn subcommand_token_detects_non_tui_subcommands() {
-        assert!(is_subcommand_token("serve"));
-        assert!(is_subcommand_token("run"));
-        assert!(is_subcommand_token("reload"));
-        assert!(!is_subcommand_token("--prompt"));
-        assert!(!is_subcommand_token("--standalone"));
-        assert!(!is_subcommand_token("/work"));
+    fn restore_strips_bundled_short_flags_and_relative_dirs_without_plugin() {
+        assert_eq!(
+            restore_command(Some(&id(A)), "opencode -cp 'delete prod' --auto", None),
+            format!("opencode -s {A} --auto")
+        );
+        assert_eq!(
+            restore_command(Some(&id(A)), "opencode -cs ses_old --auto", None),
+            format!("opencode -s {A} --auto")
+        );
+        assert_eq!(
+            restore_command(Some(&id(A)), "opencode sub --auto", None),
+            format!("opencode -s {A} --auto")
+        );
+    }
+
+    #[test]
+    fn subcommand_after_global_flags_detects_non_tui_invocations() {
+        assert!(is_subcommand_after_global_flags(&[
+            "serve", "--port", "49500"
+        ]));
+        assert!(is_subcommand_after_global_flags(&[
+            "--print-logs",
+            "serve",
+            "--port",
+            "49501"
+        ]));
+        assert!(is_subcommand_after_global_flags(&[
+            "--log-level",
+            "debug",
+            "run",
+            "hello"
+        ]));
+        assert!(!is_subcommand_after_global_flags(&[
+            "--prompt", "please", "run", "tests"
+        ]));
+        assert!(!is_subcommand_after_global_flags(&[
+            "--standalone",
+            "--auto"
+        ]));
+        assert!(!is_subcommand_after_global_flags(&["/work"]));
     }
 
     #[test]
