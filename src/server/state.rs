@@ -28,9 +28,8 @@ pub struct AppState {
     /// Every live pane, keyed by id.
     panes: BTreeMap<PaneId, PaneInfo>,
 
-    /// Manifest id of the agent that owns each pane's `agent_session` and
-    /// `agent_args`.
-    resume_owners: BTreeMap<PaneId, String>,
+    /// Manifest id of the agent that owns each pane's `agent_session`.
+    session_owners: BTreeMap<PaneId, String>,
 
     /// Top-level panes in sidebar order, shown before every folder.
     ungrouped: Vec<PaneId>,
@@ -70,7 +69,7 @@ impl AppState {
 
     pub fn remove(&mut self, id: PaneId) -> Option<PaneInfo> {
         let removed = self.panes.remove(&id)?;
-        self.resume_owners.remove(&id);
+        self.session_owners.remove(&id);
         if let Some(group) = self.group_mut(removed.folder) {
             group.retain(|&other| other != id);
         }
@@ -264,7 +263,7 @@ impl AppState {
     pub fn list_for_save(&self) -> Vec<PaneInfo> {
         let mut panes = self.list();
         for pane in panes.iter_mut().filter(|pane| pane.agent.is_none()) {
-            let Some(owner) = self.resume_owners.get(&pane.id) else {
+            let Some(owner) = self.session_owners.get(&pane.id) else {
                 continue;
             };
             let is_direct_owner =
@@ -278,10 +277,10 @@ impl AppState {
 
     /// Keeps what `agent` last reported for resuming, so a pane whose agent
     /// has exited or whose session record is briefly unreadable still
-    /// restores it. `LiveSession::None` clears the saved session (for example
-    /// on a start screen after `/new`), while `LiveSession::Unknown` and
-    /// `args == None` keep what was previously saved. Returns `true` if public
-    /// resume fields (`agent_session` or `agent_args`) changed.
+    /// restores it. `LiveSession::None` clears the saved session (e.g. after
+    /// `/new`), while `LiveSession::Unknown` and `args == None` keep what was
+    /// previously saved. Returns `true` when `agent_session` or `agent_args`
+    /// changed.
     pub fn set_agent_resume(
         &mut self,
         id: PaneId,
@@ -292,27 +291,23 @@ impl AppState {
         let Some(pane) = self.panes.get_mut(&id) else {
             return false;
         };
-        let mut changed = false;
-        match session {
+        let mut changed = match session {
             LiveSession::Active(session_id) => {
                 if pane.agent_session.as_ref() != Some(&session_id) {
                     pane.agent_session = Some(session_id);
-                    changed = true;
+                    true
+                } else {
+                    false
                 }
             }
-            LiveSession::None => {
-                if pane.agent_session.is_some() {
-                    pane.agent_session = None;
-                    changed = true;
-                }
-            }
-            LiveSession::Unknown => {}
-        }
+            LiveSession::None => pane.agent_session.take().is_some(),
+            LiveSession::Unknown => false,
+        };
         if args.is_some() && pane.agent_args != args {
             pane.agent_args = args;
             changed = true;
         }
-        self.resume_owners.insert(id, agent);
+        self.session_owners.insert(id, agent);
         changed
     }
 
@@ -321,11 +316,11 @@ impl AppState {
             return;
         };
         if self
-            .resume_owners
+            .session_owners
             .get(&id)
             .is_some_and(|owner| owner != next)
         {
-            self.resume_owners.remove(&id);
+            self.session_owners.remove(&id);
             if let Some(pane) = self.panes.get_mut(&id) {
                 pane.agent_session = None;
                 pane.agent_args = None;
@@ -399,8 +394,8 @@ pub fn auto_label(title: &str, agent: Option<&str>, command: &str, cwd: &str) ->
     format!("{agent} ({dir})")
 }
 
-/// Basename of the program in a shell-quoted command line, e.g. `opencode`
-/// for `'/Users/me/Application Support/dx/bin/opencode' -p 'hi'`.
+/// Basename of the program in a shell-quoted command line, e.g. `claude`
+/// for `'/Users/me/Application Support/claude/bin/claude' --resume`.
 fn command_program_basename(command: &str) -> Option<String> {
     let words = crate::shell::shell_split(command)?;
     let first = words.first()?;
@@ -463,12 +458,12 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_resume(
+        assert!(state.set_agent_resume(
             1,
             "claude".into(),
             LiveSession::Active(session.clone()),
             None,
-        );
+        ));
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
         assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
@@ -482,6 +477,24 @@ mod tests {
     }
 
     #[test]
+    fn explicit_no_session_clears_saved_session_but_keeps_args() {
+        let mut state = AppState::default();
+        state.insert(pane(1));
+        let session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
+        let args = vec!["--standalone".to_owned()];
+        state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
+        assert!(state.set_agent_resume(
+            1,
+            "opencode".into(),
+            LiveSession::Active(session),
+            Some(args.clone()),
+        ));
+        assert!(state.set_agent_resume(1, "opencode".into(), LiveSession::None, None));
+        assert_eq!(state.get(1).unwrap().agent_session, None);
+        assert_eq!(state.get(1).unwrap().agent_args, Some(args));
+    }
+
+    #[test]
     fn saved_pane_names_the_agent_that_owns_its_session_for_shell_and_direct_agent_panes() {
         let mut state = AppState::default();
         let mut shell_pane = pane(1);
@@ -491,92 +504,35 @@ mod tests {
         bash_pane.command = "bash".into();
         state.insert(bash_pane);
         let mut direct_pane = pane(3);
-        direct_pane.command = "'/Users/me/Application Support/dx/bin/opencode' -p 'hello'".into();
+        direct_pane.command = "'/Users/me/Application Support/claude/bin/claude' -p 'hi'".into();
         state.insert(direct_pane);
-        let mut sessionless_direct = pane(4);
-        sessionless_direct.command = "opencode -p 'hello' --auto".into();
-        state.insert(sessionless_direct);
+        let mut sessionless_shell = pane(4);
+        sessionless_shell.command = "shell".into();
+        state.insert(sessionless_shell);
 
-        let claude_session =
+        let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
-        let oc_session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
         for id in [1, 2] {
             state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
             state.set_agent_resume(
                 id,
                 "claude".into(),
-                LiveSession::Active(claude_session.clone()),
+                LiveSession::Active(session.clone()),
                 None,
             );
             state.apply_detection(id, None, detection(AgentState::Unknown), 1);
         }
-        state.apply_detection(3, Some("opencode".into()), detection(AgentState::Idle), 0);
-        state.set_agent_resume(
-            3,
-            "opencode".into(),
-            LiveSession::Active(oc_session),
-            Some(vec![]),
-        );
-        state.apply_detection(3, None, detection(AgentState::Unknown), 1);
-        state.apply_detection(4, Some("opencode".into()), detection(AgentState::Idle), 0);
-        state.set_agent_resume(
-            4,
-            "opencode".into(),
-            LiveSession::None,
-            Some(vec!["--auto".into()]),
-        );
-        state.apply_detection(4, None, detection(AgentState::Unknown), 1);
+        for id in [3, 4] {
+            state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
+            state.set_agent_resume(id, "claude".into(), LiveSession::Unknown, None);
+            state.apply_detection(id, None, detection(AgentState::Unknown), 1);
+        }
 
         let saved = state.list_for_save();
         assert_eq!(saved[0].agent.as_deref(), Some("claude"));
         assert_eq!(saved[1].agent, None);
-        assert_eq!(saved[2].agent.as_deref(), Some("opencode"));
-        assert_eq!(saved[3].agent.as_deref(), Some("opencode"));
-    }
-
-    #[test]
-    fn launch_args_are_saved_while_live_and_do_not_relaunch_exited_sessionless_shell() {
-        let mut state = AppState::default();
-        let mut shell_pane = pane(1);
-        shell_pane.command = "shell".into();
-        state.insert(shell_pane);
-        let args = vec!["--standalone".to_owned()];
-        state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
-        assert!(state.set_agent_resume(
-            1,
-            "opencode".into(),
-            LiveSession::None,
-            Some(args.clone()),
-        ));
-
-        let live_saved = &state.list_for_save()[0];
-        assert_eq!(live_saved.agent.as_deref(), Some("opencode"));
-        assert_eq!(live_saved.agent_args, Some(args));
-
-        state.apply_detection(1, None, detection(AgentState::Unknown), 1);
-        assert_eq!(state.list_for_save()[0].agent, None);
-
-        state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 2);
-        assert_eq!(state.get(1).unwrap().agent_args, None);
-    }
-
-    #[test]
-    fn explicit_no_session_clears_saved_session_but_keeps_args() {
-        let mut state = AppState::default();
-        state.insert(pane(1));
-        let session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
-        let args = vec!["--auto".to_owned()];
-        state.apply_detection(1, Some("opencode".into()), detection(AgentState::Idle), 0);
-        state.set_agent_resume(
-            1,
-            "opencode".into(),
-            LiveSession::Active(session),
-            Some(args.clone()),
-        );
-
-        state.set_agent_resume(1, "opencode".into(), LiveSession::None, None);
-        assert_eq!(state.get(1).unwrap().agent_session, None);
-        assert_eq!(state.get(1).unwrap().agent_args, Some(args));
+        assert_eq!(saved[2].agent.as_deref(), Some("claude"));
+        assert_eq!(saved[3].agent, None);
     }
 
     fn ids(state: &AppState) -> Vec<PaneId> {

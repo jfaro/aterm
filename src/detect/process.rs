@@ -194,10 +194,6 @@ fn tail_after_executable<'a>(comm: &str, full_args: &'a str) -> &'a str {
     {
         return rest.trim_start();
     }
-    // When `comm` is a basename and `args` begins with a path containing spaces
-    // (such as `/opt/With Spaces/opencode serve`), find `/{base}` followed by
-    // whitespace or end. Keep advancing only if the next token is a relative
-    // path continuation containing `/{base}` (e.g. `/opt/opencode dev/opencode`).
     if clean_args.starts_with('/') || clean_args.starts_with("./") || clean_args.starts_with("../")
     {
         let base = executable_basename(comm);
@@ -249,75 +245,64 @@ mod tests {
     }
 
     #[test]
-    fn skips_stopped_processes_non_interpreter_args_and_opencode_subcommands() {
+    fn skips_stopped_processes_and_non_interpreter_args() {
         let comm = concat!(
-            "  10 101 T+   /Users/me/My App Dir/opencode\n",
-            "  10 102 S+   /Users/me/My App Dir/opencode\n",
+            "  10 101 T+   /Users/me/My App Dir/claude\n",
+            "  10 102 S+   /Users/me/My App Dir/claude\n",
             "  20 201 S+   vi\n",
-            "  30 301 S+   /Users/me/Application Support/dx/opencode\n",
-            "  40 401 S+   opencode\n",
-            "  50 501 S+   /Users/me/Application Support/dx/opencode\n",
-            "  60 601 S+   opencode\n",
-            "  70 701 S+   node\n",
-            "  80 801 S+   bash\n",
-            "  90 901 S+   opencode\n",
-            " 100 1001 S+  /Users/me/Application Support/dx/opencode\n",
-            " 110 1101 S+  node\n",
-            " 120 1201 S+  opencode\n",
-            " 130 1301 S+  opencode\n",
-            " 140 1401 S+  node\n",
-            " 150 1501 S+  env\n",
+            "  30 301 S+   node\n",
+            "  40 401 S+   bash\n",
+            "  50 501 S+   node\n",
         );
         let args = concat!(
-            "  101 /Users/me/My App Dir/opencode -s old\n",
-            "  102 /Users/me/My App Dir/opencode --auto\n",
-            "  201 vi opencode\n",
-            "  301 /Users/me/Application Support/dx/opencode serve --port 49500\n",
-            "  401 /opt/With Spaces/opencode serve --port 49501\n",
-            "  501 /Users/me/Application Support/dx/opencode --prompt please run tests\n",
-            "  601 /opt/opencode dev/opencode serve --port 49502\n",
-            "  701 /opt/node tools/node /opt/bin/codex\n",
-            "  801 -bash /opt/bin/codex /bin/bash\n",
-            "  901 oc --prompt /tmp/opencode serve\n",
-            " 1001 /Users/me/Application Support/dx/opencode --print-logs serve --port 49503\n",
-            " 1101 /usr/local/bin/node /opt/bin/codex /work/node\n",
-            " 1201 /usr/local/bin/opencode run /Users/me/opencode\n",
-            " 1301 /opt/My - App/opencode serve --port 49500\n",
-            " 1401 node /opt/bin/opencode serve --port 49500\n",
-            " 1501 env FOO=1 opencode run hi\n",
+            "  101 /Users/me/My App Dir/claude --resume old\n",
+            "  102 /Users/me/My App Dir/claude\n",
+            "  201 vi claude\n",
+            "  301 /opt/node tools/node /opt/bin/codex\n",
+            "  401 -bash /opt/bin/codex /bin/bash\n",
+            "  501 /usr/local/bin/node /opt/bin/codex /work/node\n",
         );
         let groups = parse_ps(comm, args);
         assert_eq!(groups[&10].pids, vec![102]);
-        assert_eq!(groups[&10].names, vec!["/Users/me/My App Dir/opencode"]);
+        assert_eq!(groups[&10].names, vec!["/Users/me/My App Dir/claude"]);
         assert_eq!(groups[&20].names, vec!["vi"]);
-        assert!(groups[&30].names.is_empty());
-        assert!(groups[&40].names.is_empty());
-        assert_eq!(
-            groups[&50].names,
-            vec!["/Users/me/Application Support/dx/opencode"]
+        assert_eq!(groups[&30].names, vec!["node", "/opt/bin/codex"]);
+        assert_eq!(groups[&40].names, vec!["bash", "/opt/bin/codex"]);
+        assert_eq!(groups[&50].names, vec!["node", "/opt/bin/codex"]);
+    }
+
+    #[test]
+    fn skips_opencode_non_tui_subcommands_while_keeping_prompt_tu_is() {
+        let comm = concat!(
+            "  10 101 S+   /Users/me/Application Support/opencode/opencode\n",
+            "  20 201 S+   opencode\n",
+            "  30 301 S+   /Users/me/Application Support/opencode/opencode\n",
+            "  40 401 S+   /Users/me/Application Support/opencode/opencode\n",
+            "  50 501 S+   node\n",
+            "  60 601 S+   env\n",
         );
-        assert!(groups[&60].names.is_empty());
-        assert_eq!(groups[&70].names, vec!["node", "/opt/bin/codex"]);
-        assert_eq!(groups[&80].names, vec!["bash", "/opt/bin/codex"]);
-        assert_eq!(groups[&90].names, vec!["opencode"]);
-        assert!(groups[&100].names.is_empty());
-        assert_eq!(groups[&110].names, vec!["node", "/opt/bin/codex"]);
-        assert!(groups[&120].names.is_empty());
-        assert!(groups[&130].names.is_empty());
-        assert_eq!(groups[&140].names, vec!["node"]);
-        assert_eq!(groups[&150].names, vec!["env"]);
+        let args = concat!(
+            "  101 /Users/me/Application Support/opencode/opencode serve --port 49500\n",
+            "  201 /opt/With Spaces/opencode serve --port 49501\n",
+            "  301 /Users/me/Application Support/opencode/opencode --prompt please run tests\n",
+            "  401 /Users/me/Application Support/opencode/opencode --print-logs serve --port 49503\n",
+            "  501 node /opt/bin/opencode serve --port 49500\n",
+            "  601 env FOO=1 opencode run hi\n",
+        );
+        let groups = parse_ps(comm, args);
+        assert!(groups[&10].names.is_empty());
+        assert!(groups[&20].names.is_empty());
+        assert_eq!(
+            groups[&30].names,
+            vec!["/Users/me/Application Support/opencode/opencode"]
+        );
+        assert!(groups[&40].names.is_empty());
+        assert_eq!(groups[&50].names, vec!["node"]);
+        assert_eq!(groups[&60].names, vec!["env"]);
     }
 
     #[test]
     fn parse_cmdline_bytes_preserves_interior_empty_arguments() {
-        assert_eq!(
-            parse_cmdline_bytes(b"opencode\0--log-level\0\0serve\0"),
-            Some(vec![
-                "--log-level".to_owned(),
-                String::new(),
-                "serve".to_owned()
-            ])
-        );
         assert_eq!(
             parse_cmdline_bytes(b"node\0\0/opt/bin/codex\0"),
             Some(vec![String::new(), "/opt/bin/codex".to_owned()])

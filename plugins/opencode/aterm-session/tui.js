@@ -1,4 +1,4 @@
-// Publishes the session this OpenCode TUI shows to aterm, which names and resumes the pane from it.
+// Publishes the session this OpenCode TUI shows to aterm, which names, tracks, and resumes the pane from it.
 // Install: ln -s <aterm checkout>/plugins/opencode/aterm-session ~/.config/opencode/plugins/aterm-session
 
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
@@ -6,9 +6,10 @@ import { isAbsolute, join } from "node:path"
 
 const POLL_MS = 500
 const DEFAULT_TITLE = /^(New|Child) session - \d{4}-\d{2}-\d{2}T/
-const CONVERSATION_FLAGS = new Set(["c", "continue", "no-continue"])
-const CONVERSATION_VALUE_FLAGS = new Set(["s", "session", "p", "prompt"])
-const KEPT_BOOL_FLAGS = new Set([
+const SKIP_VALUE_FLAGS = new Set(["prompt", "session", "log-level", "completions"])
+const BOOL_FLAGS = new Set([
+  "continue",
+  "no-continue",
   "standalone",
   "no-standalone",
   "auto",
@@ -22,8 +23,8 @@ const KEPT_BOOL_FLAGS = new Set([
   "dangerously-skip-permissions",
   "no-dangerously-skip-permissions",
 ])
-const KEPT_VALUE_FLAGS = new Set(["server", "log-level", "completions"])
-const BOOL_VALUES = new Set(["true", "false", "yes", "no", "on", "off", "1", "0", "y", "n"])
+const FALSE_VALUES = new Set(["false", "no", "off", "0", "n"])
+const BOOL_VALUES = new Set(["true", "yes", "on", "1", "y", ...FALSE_VALUES])
 const STATUS_EVENTS = [
   "session.renamed",
   "session.execution.started",
@@ -41,6 +42,10 @@ function isBoolValue(token) {
   return typeof token === "string" && BOOL_VALUES.has(token.toLowerCase())
 }
 
+function isFalseValue(token) {
+  return typeof token === "string" && FALSE_VALUES.has(token.toLowerCase())
+}
+
 function stripUrlCredentials(url) {
   const schemeEnd = url.indexOf("://")
   const authorityStart = schemeEnd === -1 ? 0 : schemeEnd + 3
@@ -52,6 +57,9 @@ function stripUrlCredentials(url) {
   return url.slice(0, authorityStart) + rest.slice(at + 1)
 }
 
+// Allowlist only the flags worth replaying on restore (`--standalone`, `--auto`,
+// `--server`, and an optional directory). Everything else (prompts, sessions,
+// bundled short flags) is dropped so secrets never reach the sidecar file.
 function sanitizeLaunchArgs(argv) {
   const out = []
   for (let i = 0; i < argv.length; i++) {
@@ -61,56 +69,30 @@ function sanitizeLaunchArgs(argv) {
       const raw = arg.slice(2)
       const eq = raw.indexOf("=")
       const name = eq === -1 ? raw : raw.slice(0, eq)
-      const hasValue = eq !== -1
-      if (CONVERSATION_FLAGS.has(name)) {
-        if (!hasValue && isBoolValue(argv[i + 1])) i++
+      const value = eq === -1 ? undefined : raw.slice(eq + 1)
+      if (name === "standalone" || name === "auto") {
+        let explicit = value
+        if (explicit === undefined && isBoolValue(argv[i + 1])) explicit = argv[++i]
+        if (!isFalseValue(explicit)) out.push(`--${name}`)
         continue
       }
-      if (CONVERSATION_VALUE_FLAGS.has(name)) {
-        if (!hasValue && i + 1 < argv.length) i++
+      if (name === "server") {
+        const url = value !== undefined ? value : argv[++i]
+        if (url !== undefined) out.push("--server", stripUrlCredentials(url))
         continue
       }
-      if (name === "server" && hasValue) {
-        const prefix = arg.slice(0, arg.indexOf("=") + 1)
-        out.push(prefix + stripUrlCredentials(arg.slice(prefix.length)))
-        continue
-      }
-      out.push(arg)
-      if (!hasValue && KEPT_BOOL_FLAGS.has(name) && isBoolValue(argv[i + 1])) {
-        out.push(argv[++i])
-      } else if (!hasValue && KEPT_VALUE_FLAGS.has(name) && i + 1 < argv.length) {
-        const value = argv[++i]
-        out.push(name === "server" ? stripUrlCredentials(value) : value)
+      if (value === undefined) {
+        if (SKIP_VALUE_FLAGS.has(name) && i + 1 < argv.length) i++
+        else if (BOOL_FLAGS.has(name) && isBoolValue(argv[i + 1])) i++
       }
       continue
     }
     if (arg.startsWith("-") && arg.length > 1) {
-      const eq = arg.indexOf("=")
-      const letters = eq === -1 ? arg.slice(1) : arg.slice(1, eq)
-      const eqTail = eq === -1 ? "" : arg.slice(eq)
-      // Handle single and bundled short flags such as `-c`, `-p`, `-cp`, `-cp=val`, `-cs=val`.
-      let kept = ""
-      let consumedNext = false
-      let droppedEq = false
-      for (let j = 0; j < letters.length; j++) {
-        const ch = letters[j]
-        const isLast = j === letters.length - 1
-        if (CONVERSATION_FLAGS.has(ch)) {
-          if (isLast) {
-            if (eq !== -1) droppedEq = true
-            else if (isBoolValue(argv[i + 1])) consumedNext = true
-          }
-          continue
-        }
-        if (CONVERSATION_VALUE_FLAGS.has(ch)) {
-          if (eq !== -1) droppedEq = true
-          else if (isLast && i + 1 < argv.length) consumedNext = true
-          break
-        }
-        kept += ch
+      if (!arg.includes("=")) {
+        const last = arg[arg.length - 1]
+        if ((last === "p" || last === "s") && i + 1 < argv.length) i++
+        else if (last === "c" && isBoolValue(argv[i + 1])) i++
       }
-      if (kept.length > 0) out.push(`-${kept}${droppedEq ? "" : eqTail}`)
-      if (consumedNext) i++
       continue
     }
     // OpenCode already chdir'd to the positional directory, so replace a

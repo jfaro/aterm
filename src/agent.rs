@@ -1,4 +1,4 @@
-//! Agents whose conversations aterm can resume after a server restart.
+//! Resumable coding agents: common session-id validation and dispatch.
 
 use std::fmt;
 use std::path::Path;

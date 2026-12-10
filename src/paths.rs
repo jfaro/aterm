@@ -5,7 +5,7 @@ use std::path::PathBuf;
 /// Socket the server listens on. `ATERM_SOCKET` overrides the default so
 /// multiple independent servers (e.g. tests) can coexist. Relative overrides
 /// are resolved against the current directory so panes in other directories
-/// find the same socket and plugin registry.
+/// find the same socket.
 pub fn socket_path() -> PathBuf {
     match std::env::var_os("ATERM_SOCKET") {
         Some(path) => resolve_path(PathBuf::from(path)),

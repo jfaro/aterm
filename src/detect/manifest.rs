@@ -464,13 +464,13 @@ mod tests {
 
         assert_eq!(
             state_of(
-                "  ┃  Build · Claude Sonnet 5 Anduril (Anthropic native)\n  ╹▀▀▀▀▀▀\n  /private/tmp/oc-scratch    11.8K (1%) · $0.01  ctrl+p commands"
+                "  ┃  Build · Claude Sonnet\n  ╹▀▀▀▀▀▀\n  /private/tmp/oc-scratch    11.8K (1%) · $0.01  ctrl+p commands"
             ),
             AgentState::Idle
         );
         assert_eq!(
             state_of(
-                "     ⠙ Running command…\n  ┃  Build · Claude Sonnet 5 Anduril (Anthropic native)\n  ╹▀▀▀▀▀▀\n   ⬝⬝■■■■■■ esc interrupt     ↓ 1 shell · $0.00  ctrl+p commands"
+                "     ⠙ Running command…\n  ┃  Build · Claude Sonnet\n  ╹▀▀▀▀▀▀\n   ⬝⬝■■■■■■ esc interrupt     ↓ 1 shell · $0.00  ctrl+p commands"
             ),
             AgentState::Working
         );
