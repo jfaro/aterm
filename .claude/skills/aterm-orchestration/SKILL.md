@@ -39,9 +39,12 @@ as `blocked`. `aterm pane send-keys 4 enter` trusts it.
 
 `opencode` takes its own flags after `--` like any command. `--standalone`
 gives it a private server instead of the shared background service, and
-`--server <url>` attaches to a specific one. It shows `blocked` for a
-permission prompt (`enter` allows once) and for a question prompt (`enter`
-picks the highlighted answer).
+`--server <url>` attaches to a specific one. When connected to the shared
+background service, tool shells inherit the service's environment rather than
+the pane's `ATERM_SOCKET` and `ATERM_PANE`; pass `--standalone` when an
+OpenCode agent needs its own pane's `ATERM_*` variables. It shows `blocked`
+for a permission prompt (`enter` allows once) and for a question prompt
+(`enter` picks the highlighted answer).
 
 Use a folder to group a task's panes together (`aterm folder create <name>`
 prints a folder id).

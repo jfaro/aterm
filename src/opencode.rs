@@ -19,9 +19,10 @@ use crate::shell::shell_split;
 /// What the plugin publishes for one OpenCode TUI.
 #[derive(Deserialize)]
 struct Entry {
-    /// `None` on the start screen, before any session exists.
+    /// `None` on the start screen, before any session exists. Parsed as a raw
+    /// string so an unexpected id never discards `status`, `title`, or `args`.
     #[serde(rename = "sessionId")]
-    session_id: Option<SessionId>,
+    session_id: Option<String>,
 
     /// `None` until OpenCode has titled the session.
     #[serde(default)]
@@ -49,9 +50,9 @@ fn entry(registry: &Path, pids: &[i32]) -> Option<Entry> {
 pub fn live_session(registry: &Path, pids: &[i32]) -> LiveSession {
     match entry(registry, pids) {
         Some(Entry {
-            session_id: Some(id),
+            session_id: Some(raw),
             ..
-        }) => LiveSession::Active(id),
+        }) => SessionId::try_from(raw).map_or(LiveSession::Unknown, LiveSession::Active),
         Some(Entry {
             session_id: None, ..
         }) => LiveSession::None,
@@ -96,19 +97,23 @@ pub fn prune_stale_entries(registry: &Path) {
     }
 }
 
-/// The arguments the OpenCode TUI among `pids` was launched with.
+/// Sanitized launch arguments reported by the OpenCode TUI among `pids`.
+/// Session/prompt flags and URL credentials are stripped before persisting.
 pub fn launch_args(registry: &Path, pids: &[i32]) -> Option<Vec<String>> {
-    entry(registry, pids)?.args
+    let args = entry(registry, pids)?.args?;
+    Some(sanitize_flags(&args))
 }
 
 /// The title of `session`, shown by the OpenCode TUI among `pids`. `None`
 /// until OpenCode has titled it, or when that TUI shows another session.
 pub fn conversation_title(registry: &Path, pids: &[i32], session: &SessionId) -> Option<String> {
     let entry = entry(registry, pids)?;
-    entry
+    let shown = entry
         .session_id
-        .as_ref()
-        .filter(|shown| *shown == session)?;
+        .and_then(|raw| SessionId::try_from(raw).ok())?;
+    if &shown != session {
+        return None;
+    }
     entry.title
 }
 
@@ -116,9 +121,9 @@ const CONVERSATION_FLAGS: [&str; 2] = ["c", "continue"];
 
 const CONVERSATION_VALUE_FLAGS: [&str; 4] = ["s", "session", "p", "prompt"];
 
-const KEPT_VALUE_FLAGS: [&str; 2] = ["server", "log-level"];
+const KEPT_VALUE_FLAGS: [&str; 3] = ["server", "log-level", "completions"];
 
-const SUBCOMMANDS: [&str; 16] = [
+const SUBCOMMANDS: [&str; 19] = [
     "upgrade",
     "update",
     "uninstall",
@@ -134,8 +139,31 @@ const SUBCOMMANDS: [&str; 16] = [
     "run",
     "session",
     "service",
+    "reload",
+    "machine",
+    "pair",
     "serve",
 ];
+
+/// Whether `args` (everything after the `opencode` executable) invoke a
+/// non-TUI subcommand such as `serve` or `run`.
+pub fn is_subcommand_args(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            return false;
+        }
+        let Some(name) = flag_name(arg) else {
+            return SUBCOMMANDS.contains(&arg);
+        };
+        if !arg.contains('=')
+            && (CONVERSATION_VALUE_FLAGS.contains(&name) || KEPT_VALUE_FLAGS.contains(&name))
+        {
+            iter.next();
+        }
+    }
+    false
+}
 
 /// Command that brings back an OpenCode pane's own session.
 ///
@@ -153,8 +181,9 @@ pub fn restore_command(
     pane_command: &str,
     launch_args: Option<&[String]>,
 ) -> String {
+    let program = opencode_program(pane_command);
     let mut argv = match launch_args {
-        Some(args) => launch_flags("opencode", args),
+        Some(args) => launch_flags(&program, args),
         None => launch_argv(pane_command),
     };
     if let Some(id) = session {
@@ -162,6 +191,16 @@ pub fn restore_command(
         argv.insert(2, id.to_string());
     }
     shell_join(&argv)
+}
+
+fn opencode_program(pane_command: &str) -> String {
+    if let Some(words) = shell_split(pane_command)
+        && let Some(program) = words.first()
+        && Path::new(program).file_name() == Some("opencode".as_ref())
+    {
+        return program.clone();
+    }
+    "opencode".to_owned()
 }
 
 fn launch_argv(pane_command: &str) -> Vec<String> {
@@ -180,18 +219,24 @@ fn launch_argv(pane_command: &str) -> Vec<String> {
 
 /// `program` with the launch flags among `args` that survive a restore.
 fn launch_flags(program: &str, args: &[String]) -> Vec<String> {
-    let plain = || vec!["opencode".to_owned()];
     let mut argv = vec![program.to_owned()];
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
+    argv.extend(sanitize_flags(args));
+    argv
+}
+
+/// Strips session/prompt flags, subcommands, and URL credentials from `args`.
+fn sanitize_flags(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
         if arg == "--" {
             break;
         }
         let Some(name) = flag_name(arg) else {
             if SUBCOMMANDS.contains(&arg.as_str()) {
-                return plain();
+                return Vec::new();
             }
-            argv.push(arg.clone());
+            kept.push(arg.clone());
             continue;
         };
         let has_value = arg.contains('=');
@@ -200,19 +245,44 @@ fn launch_flags(program: &str, args: &[String]) -> Vec<String> {
         }
         if CONVERSATION_VALUE_FLAGS.contains(&name) {
             if !has_value {
-                args.next();
+                iter.next();
             }
             continue;
         }
-        argv.push(arg.clone());
+        if name == "server" && has_value {
+            if let Some((prefix, url)) = arg.split_once('=') {
+                kept.push(format!("{prefix}={}", strip_url_credentials(url)));
+            }
+            continue;
+        }
+        kept.push(arg.clone());
         if !has_value
             && KEPT_VALUE_FLAGS.contains(&name)
-            && let Some(value) = args.next()
+            && let Some(value) = iter.next()
         {
-            argv.push(value.clone());
+            if name == "server" {
+                kept.push(strip_url_credentials(value));
+            } else {
+                kept.push(value.clone());
+            }
         }
     }
-    argv
+    kept
+}
+
+/// Removes `user:pass@` from a URL authority so credentials are never saved.
+fn strip_url_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &url[authority_start..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+    format!("{}{}", &url[..authority_start], &rest[at + 1..])
 }
 
 /// The flag name of `arg` without leading dashes or `=value`. `None` for a
@@ -277,14 +347,63 @@ mod tests {
     }
 
     #[test]
-    fn live_session_ignores_an_entry_with_an_invalid_id() {
+    fn live_session_ignores_an_entry_with_an_invalid_id_without_dropping_status() {
         let dir = registry(
             "invalid",
-            &[(10, r#"{"sessionId":"../../x","title":null}"#)],
+            &[(
+                10,
+                r#"{"sessionId":"../../x","title":null,"status":"working","args":["--auto","-p","secret"]}"#,
+            )],
         );
 
         assert_eq!(live_session(&dir, &[10]), LiveSession::Unknown);
+        assert_eq!(live_status(&dir, &[10]), Some(AgentState::Working));
+        assert_eq!(launch_args(&dir, &[10]), Some(vec!["--auto".to_owned()]));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn launch_args_strips_prompts_and_server_credentials() {
+        let dir = registry(
+            "sanitize",
+            &[(
+                10,
+                r#"{"sessionId":null,"args":["--auto","-p","secret","--server","http://user:pw@127.0.0.1:49374/api"]}"#,
+            )],
+        );
+
+        assert_eq!(
+            launch_args(&dir, &[10]),
+            Some(vec![
+                "--auto".to_owned(),
+                "--server".to_owned(),
+                "http://127.0.0.1:49374/api".to_owned(),
+            ])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_keeps_explicit_opencode_binary_path_with_plugin_args() {
+        let args = ["--auto"].map(str::to_owned);
+        assert_eq!(
+            restore_command(Some(&id(A)), "/opt/oc-dev/bin/opencode --auto", Some(&args)),
+            format!("/opt/oc-dev/bin/opencode -s {A} --auto")
+        );
+    }
+
+    #[test]
+    fn subcommand_args_detects_non_tui_invocations() {
+        assert!(is_subcommand_args(&["serve", "--port", "49500"]));
+        assert!(is_subcommand_args(&["--auto", "run", "hello"]));
+        assert!(is_subcommand_args(&["reload"]));
+        assert!(!is_subcommand_args(&[]));
+        assert!(!is_subcommand_args(&["--standalone", "--auto"]));
+        assert!(!is_subcommand_args(&[
+            "--server",
+            "http://127.0.0.1:1",
+            "/work"
+        ]));
     }
 
     #[test]

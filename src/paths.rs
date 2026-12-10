@@ -3,10 +3,21 @@ use std::path::Path;
 use std::path::PathBuf;
 
 /// Socket the server listens on. `ATERM_SOCKET` overrides the default so
-/// multiple independent servers (e.g. tests) can coexist.
+/// multiple independent servers (e.g. tests) can coexist. Relative overrides
+/// are resolved against the current directory so panes in other directories
+/// find the same socket and plugin registry.
 pub fn socket_path() -> PathBuf {
     match std::env::var_os("ATERM_SOCKET") {
-        Some(path) => PathBuf::from(path),
+        Some(path) => {
+            let path = PathBuf::from(path);
+            if path.is_relative()
+                && let Ok(cwd) = std::env::current_dir()
+            {
+                cwd.join(path)
+            } else {
+                path
+            }
+        }
         None => default_runtime_dir().join("aterm.sock"),
     }
 }

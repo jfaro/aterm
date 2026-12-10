@@ -130,6 +130,7 @@ pub async fn run(fresh: bool) -> Result<()> {
     // Let in-flight responses (e.g. to `server.stop`) reach their clients.
     tokio::time::sleep(Duration::from_millis(50)).await;
     server.stopping.store(true, Ordering::Release);
+    server.detect(&mut HashMap::new(), &mut HashMap::new(), true);
     server.save_session();
     server.inner.lock().unwrap().runtimes.clear();
     let _ = std::fs::remove_file(&socket);
@@ -504,7 +505,8 @@ impl Server {
             let resumable = manifest.and_then(|m| ResumableAgent::from_manifest_id(&m.id));
             let confirmed =
                 known_session.is_some() && pgid.is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
-            let lookup = force || !confirmed;
+            let lookup =
+                force || !confirmed || resumable.is_some_and(ResumableAgent::fast_live_session);
             let agent_session = if lookup {
                 group
                     .zip(resumable)
@@ -538,20 +540,19 @@ impl Server {
                 .zip(live)
                 .and_then(|(resumable, session)| resumable.conversation_title(pids, session));
             let detection = match manifest {
-                Some(manifest) => {
-                    let (title, lines) = terminal.detection_snapshot();
-                    let screen = manifest.detect(&Snapshot {
-                        title: &title,
-                        lines: &lines,
-                    });
-                    match resumable.and_then(|r| r.live_status(pids)) {
-                        Some(state) if screen.state != AgentState::Blocked => Detection {
-                            state,
-                            rule: (state != AgentState::Idle).then(|| "plugin".into()),
-                        },
-                        _ => screen,
+                Some(manifest) => match resumable.and_then(|r| r.live_status(pids)) {
+                    Some(state) => Detection {
+                        state,
+                        rule: (state != AgentState::Idle).then(|| "plugin".into()),
+                    },
+                    None => {
+                        let (title, lines) = terminal.detection_snapshot();
+                        manifest.detect(&Snapshot {
+                            title: &title,
+                            lines: &lines,
+                        })
                     }
-                }
+                },
                 None => Detection {
                     state: AgentState::Unknown,
                     rule: None,
@@ -560,7 +561,7 @@ impl Server {
             let agent = manifest.map(|m| m.id.clone());
             let title = conversation_title.unwrap_or_else(|| terminal.title());
 
-            let (status_changed, renamed) = {
+            let (status_changed, updated) = {
                 let mut inner = self.inner.lock().unwrap();
                 let status_changed = inner.state.apply_detection(
                     id,
@@ -568,22 +569,23 @@ impl Server {
                     detection.clone(),
                     unix_millis(SystemTime::now()),
                 );
-                if let Some(owner) = agent.clone()
+                let resume_changed = if let Some(owner) = agent.clone()
                     && (agent_session != LiveSession::Unknown || agent_args.is_some())
                 {
                     inner
                         .state
-                        .set_agent_resume(id, owner, agent_session, agent_args);
-                }
+                        .set_agent_resume(id, owner, agent_session, agent_args)
+                } else {
+                    false
+                };
                 if let Some(cwd) = live_cwd {
                     inner.state.set_cwd(id, cwd);
                 }
-                let renamed = inner
-                    .state
-                    .refresh_auto_name(id, &title)
+                let renamed = inner.state.refresh_auto_name(id, &title);
+                let updated = (renamed || resume_changed)
                     .then(|| inner.state.get(id).cloned())
                     .flatten();
-                (status_changed, renamed)
+                (status_changed, updated)
             };
             if status_changed {
                 self.emit(
@@ -591,7 +593,7 @@ impl Server {
                     json!({ "pane": id, "agent": agent, "status": detection.state }),
                 );
             }
-            if let Some(info) = renamed {
+            if let Some(info) = updated {
                 self.emit(events::PANE_UPDATED, json!({ "pane": id, "info": info }));
             }
         }

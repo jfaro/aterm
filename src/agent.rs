@@ -24,10 +24,10 @@ pub enum LiveSession {
     Unknown,
 }
 
-/// An agent conversation id: a UUID (Claude, agy) or an OpenCode id such as
-/// `ses_da31779aeffeoahL7CeyadTFj8` (`ses_`, 12 lowercase hex digits, 14
-/// ASCII alphanumerics). Both are safe to put on a shell command line and in a
-/// file name.
+/// An agent conversation id: a UUID (Claude, agy) or an OpenCode id starting
+/// with `ses` followed by ASCII alphanumerics, `_`, or `-` (for example
+/// `ses_da31779aeffeoahL7CeyadTFj8` or a custom `ses_myfeature`). Both are
+/// safe to put on a shell command line and in a file name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct SessionId(String);
@@ -53,12 +53,15 @@ fn is_uuid(id: &str) -> bool {
 }
 
 fn is_opencode_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix("ses_").filter(|rest| rest.len() == 26) else {
+    let bytes = id.as_bytes();
+    let Some(rest) = bytes.strip_prefix(b"ses") else {
         return false;
     };
-    let (hex, tail) = rest.split_at(12);
-    hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        && tail.bytes().all(|b| b.is_ascii_alphanumeric())
+    !rest.is_empty()
+        && bytes.len() <= 128
+        && rest
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
 impl From<SessionId> for String {
@@ -90,6 +93,13 @@ impl ResumableAgent {
             "opencode" => Some(Self::OpenCode),
             _ => None,
         }
+    }
+
+    /// Whether querying [`Self::live_session`] is cheap enough to run on every
+    /// output tick rather than only on forced ticks, so route changes like
+    /// `/new` are noticed immediately.
+    pub fn fast_live_session(self) -> bool {
+        matches!(self, Self::OpenCode)
     }
 
     /// The conversation the agent process among `pids` is running right now.
@@ -162,25 +172,26 @@ mod tests {
 
     #[test]
     fn session_id_must_be_a_uuid_or_an_opencode_id() {
-        for good in [A, OPENCODE] {
+        for good in [A, OPENCODE, "ses_myfeature", "ses_review-1"] {
             assert_eq!(
                 SessionId::try_from(good.to_owned()).unwrap().to_string(),
                 good
             );
         }
+        let overlong = format!("ses_{}", "a".repeat(125));
         for bad in [
             "",
             "latest",
+            "ses",
             &A[1..],
             &format!("{A}; rm -rf ~"),
             &A.replace('-', "x"),
             &format!("{OPENCODE}; rm -rf ~"),
-            &OPENCODE[..OPENCODE.len() - 1],
             "ses_da31779aeffeoahL7Cey/../../x",
             "ses_da31779aeffeoahL7Cey$(id)xx",
-            "ses_DA31779AEFFEoahL7CeyadTFj8",
-            "ses_da31779aeffeoahL7CeyadT_j8",
+            "ses_aaaaaaaaaaébbbbbbbbbbbbbb",
             "xxx_da31779aeffeoahL7CeyadTFj8",
+            &overlong,
         ] {
             assert!(SessionId::try_from(bad.to_owned()).is_err(), "{bad:?}");
         }

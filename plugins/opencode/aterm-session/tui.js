@@ -1,11 +1,12 @@
 // Publishes the session this OpenCode TUI shows to aterm, which names and resumes the pane from it.
 // Install: ln -s <aterm checkout>/plugins/opencode/aterm-session ~/.config/opencode/plugins/aterm-session
 
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
-import { join } from "node:path"
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs"
+import { isAbsolute, join } from "node:path"
 
 const POLL_MS = 500
 const DEFAULT_TITLE = /^(New|Child) session - \d{4}-\d{2}-\d{2}T/
+const VALUE_FLAGS = new Set(["s", "session", "p", "prompt", "server", "log-level", "completions"])
 const STATUS_EVENTS = [
   "session.execution.started",
   "session.execution.succeeded",
@@ -13,7 +14,39 @@ const STATUS_EVENTS = [
   "session.execution.interrupted",
   "permission.asked",
   "permission.replied",
+  "session.form.create",
+  "session.form.reply",
+  "session.form.cancel",
 ]
+
+function resolveLaunchArgs(argv) {
+  const out = []
+  let afterTerminator = false
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (afterTerminator) {
+      out.push(arg)
+      continue
+    }
+    if (arg === "--") {
+      afterTerminator = true
+      out.push(arg)
+      continue
+    }
+    if (arg.startsWith("-")) {
+      out.push(arg)
+      const raw = arg.startsWith("--") ? arg.slice(2) : arg.slice(1)
+      if (!raw.includes("=") && VALUE_FLAGS.has(raw) && i + 1 < argv.length) {
+        out.push(argv[++i])
+      }
+      continue
+    }
+    // OpenCode already chdir'd to the positional directory, so replace a
+    // relative path with process.cwd() to avoid doubling it on restore.
+    out.push(isAbsolute(arg) ? arg : process.cwd())
+  }
+  return out
+}
 
 function sessionStatus(api, sessionId) {
   if (!sessionId) return "idle"
@@ -38,20 +71,33 @@ export default {
     const file = join(dir, `${process.pid}.json`)
     mkdirSync(dir, { recursive: true, mode: 0o700 })
 
+    const launchArgs = resolveLaunchArgs(process.argv.slice(2))
+    let lastSessionId = null
     let published = ""
     let failed = false
     const publish = () => {
       try {
         const route = api.ui.router.current()
-        const sessionId = route.type === "session" ? route.sessionID : null
+        if (route.type === "session") {
+          lastSessionId = route.sessionID ?? null
+        } else if (route.type === "home") {
+          lastSessionId = null
+        }
+        const sessionId =
+          route.type === "session"
+            ? (route.sessionID ?? null)
+            : route.type === "home"
+              ? null
+              : (route.data?.sessionID ?? lastSessionId)
         const title = sessionId ? api.data.session.get(sessionId)?.title : undefined
         const entry = JSON.stringify({
           sessionId,
           title: title && !DEFAULT_TITLE.test(title) ? title : null,
-          args: process.argv.slice(2),
+          args: launchArgs,
           status: sessionStatus(api, sessionId),
         })
-        if (entry === published) return
+        if (entry === published && existsSync(file)) return
+        mkdirSync(dir, { recursive: true, mode: 0o700 })
         writeFileSync(`${file}.tmp`, entry)
         renameSync(`${file}.tmp`, file)
         published = entry

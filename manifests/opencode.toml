@@ -8,7 +8,7 @@ state = "blocked"
 priority = 300
 region = "bottom(6)"
 any = [
-  { contains = ["allow once", "always allow", "reject"] },
+  { contains = ["allow once", "always allow", "reject", "enter confirm"] },
   { contains = ["enter submit", "esc dismiss"] },
 ]
 
