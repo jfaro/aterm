@@ -256,11 +256,32 @@ impl AppState {
         Some(pane)
     }
 
+    /// Every pane in sidebar order, as written to the session file. A direct
+    /// agent command pane keeps naming its owning agent even if temporarily
+    /// undetected, and a shell pane keeps naming its owning agent when it has
+    /// a saved conversation to resume.
+    pub fn list_for_save(&self) -> Vec<PaneInfo> {
+        let mut panes = self.list();
+        for pane in panes.iter_mut().filter(|pane| pane.agent.is_none()) {
+            let Some(owner) = self.session_owners.get(&pane.id) else {
+                continue;
+            };
+            let is_direct_owner =
+                command_program_basename(&pane.command).as_deref() == Some(owner.as_str());
+            if is_direct_owner || (pane.command == "shell" && pane.agent_session.is_some()) {
+                pane.agent = Some(owner.clone());
+            }
+        }
+        panes
+    }
+
     /// Keeps the last conversation seen, so a pane whose agent has exited or
     /// whose session record is briefly unreadable still restores it.
-    pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: SessionId) {
+    pub fn set_agent_session(&mut self, id: PaneId, agent: String, session: Option<SessionId>) {
         if let Some(pane) = self.panes.get_mut(&id) {
-            pane.agent_session = Some(session);
+            if session.is_some() {
+                pane.agent_session = session;
+            }
             self.session_owners.insert(id, agent);
         }
     }
@@ -347,6 +368,17 @@ pub fn auto_label(title: &str, agent: Option<&str>, command: &str, cwd: &str) ->
     format!("{agent} ({dir})")
 }
 
+/// Basename of the program in a shell-quoted command line, e.g. `claude`
+/// for `'/Users/me/Application Support/claude/bin/claude' --resume`.
+fn command_program_basename(command: &str) -> Option<String> {
+    let words = crate::shell::shell_split(command)?;
+    let first = words.first()?;
+    Path::new(first)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+}
+
 /// Basename of the program in a command line, e.g. `claude` for
 /// `/opt/bin/claude --resume`.
 pub fn program_name(command: &str) -> String {
@@ -398,7 +430,7 @@ mod tests {
         let session =
             SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
         state.apply_detection(1, Some("claude".into()), detection(AgentState::Idle), 0);
-        state.set_agent_session(1, "claude".into(), session.clone());
+        state.set_agent_session(1, "claude".into(), Some(session.clone()));
 
         state.apply_detection(1, None, detection(AgentState::Unknown), 1);
         assert_eq!(state.get(1).unwrap().agent_session, Some(session.clone()));
@@ -409,6 +441,42 @@ mod tests {
         state.apply_detection(1, None, detection(AgentState::Unknown), 3);
         state.apply_detection(1, Some("agy".into()), detection(AgentState::Idle), 4);
         assert_eq!(state.get(1).unwrap().agent_session, None);
+    }
+
+    #[test]
+    fn saved_pane_names_the_agent_that_owns_its_session_for_shell_and_direct_agent_panes() {
+        let mut state = AppState::default();
+        let mut shell_pane = pane(1);
+        shell_pane.command = "shell".into();
+        state.insert(shell_pane);
+        let mut bash_pane = pane(2);
+        bash_pane.command = "bash".into();
+        state.insert(bash_pane);
+        let mut direct_pane = pane(3);
+        direct_pane.command = "'/Users/me/Application Support/claude/bin/claude' -p 'hi'".into();
+        state.insert(direct_pane);
+        let mut sessionless_shell = pane(4);
+        sessionless_shell.command = "shell".into();
+        state.insert(sessionless_shell);
+
+        let session =
+            SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
+        for id in [1, 2] {
+            state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
+            state.set_agent_session(id, "claude".into(), Some(session.clone()));
+            state.apply_detection(id, None, detection(AgentState::Unknown), 1);
+        }
+        for id in [3, 4] {
+            state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 0);
+            state.set_agent_session(id, "claude".into(), None);
+            state.apply_detection(id, None, detection(AgentState::Unknown), 1);
+        }
+
+        let saved = state.list_for_save();
+        assert_eq!(saved[0].agent.as_deref(), Some("claude"));
+        assert_eq!(saved[1].agent, None);
+        assert_eq!(saved[2].agent.as_deref(), Some("claude"));
+        assert_eq!(saved[3].agent, None);
     }
 
     fn ids(state: &AppState) -> Vec<PaneId> {
