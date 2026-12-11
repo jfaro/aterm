@@ -169,6 +169,7 @@ pub mod methods {
     pub const PANE_RENAME: &str = "pane.rename";
     pub const PANE_SET_ARCHIVED: &str = "pane.set_archived";
     pub const PANE_MOVE: &str = "pane.move";
+    pub const PANE_FOCUS: &str = "pane.focus";
     pub const PANE_CLOSE: &str = "pane.close";
 
     // Folder actions.
@@ -319,6 +320,7 @@ pub mod events {
     pub const PANE_CREATED: &str = "pane.created";
     pub const PANE_UPDATED: &str = "pane.updated";
     pub const PANE_MOVED: &str = "pane.moved";
+    pub const PANE_FOCUSED: &str = "pane.focused";
     pub const PANE_OUTPUT_CHANGED: &str = "pane.output_changed";
     pub const PANE_AGENT_STATUS_CHANGED: &str = "pane.agent_status_changed";
     pub const PANE_EXITED: &str = "pane.exited";

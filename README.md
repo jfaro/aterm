@@ -18,6 +18,7 @@ aterm pane read 1 --lines 20
 aterm pane send-text 1 'fix the failing test' --enter
 aterm pane send-keys 1 down enter       # named keys: enter, esc, ctrl-c, alt-left, f5, …
 aterm pane move 3 1                     # move pane 3 to the top of its folder (or the top level)
+aterm pane focus 3                      # focus pane 3 in attached TUI clients (expanding its folder if collapsed)
 aterm pane archive 3                    # done with pane 3 for now: keep it open, stop showing green
 aterm pane unarchive 3
 
@@ -127,6 +128,7 @@ and replies look like `{"id": 1, "result": …}` or `{"id": 1, "error": "…"}`.
 | `pane.rename`     | `pane`, `name?` (omit or blank to auto-name) |
 | `pane.set_archived` | `pane`, `archived`                         |
 | `pane.move`       | `pane`, `index` (0-based within the group, clamped), `folder?` (omit to stay, `null` for the top level) |
+| `pane.focus`      | `pane` (focuses in attached TUI clients, expanding its folder if collapsed) |
 | `pane.close`      | `pane`                                       |
 | `folder.list`     |                                              |
 | `folder.create`   | `name` (not blank)                           |
@@ -136,7 +138,7 @@ and replies look like `{"id": 1, "result": …}` or `{"id": 1, "error": "…"}`.
 | `events.subscribe`|                                              |
 
 Events (`{"event": …, "data": {"pane": id, …}}`): `pane.created`, `pane.updated`,
-`pane.moved`, `pane.output_changed`, `pane.agent_status_changed`, `pane.exited`, `pane.closed`.
+`pane.moved`, `pane.focused`, `pane.output_changed`, `pane.agent_status_changed`, `pane.exited`, `pane.closed`.
 Folder events carry `{"folder": id, …}`: `folder.created`, `folder.updated`, `folder.deleted`.
 Deleting a folder also sends `pane.moved` for each of its panes.
 

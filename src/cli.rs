@@ -176,6 +176,12 @@ pub enum PaneAction {
         top_level: bool,
     },
 
+    /// Focus a pane in attached TUI clients, expanding its folder if collapsed.
+    Focus {
+        /// Pane to focus.
+        pane: PaneId,
+    },
+
     /// Kill a pane's process and remove it.
     Close {
         /// Pane to close.
@@ -415,6 +421,9 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
                 },
             )
             .await?;
+        }
+        PaneAction::Focus { pane } => {
+            conn.call(methods::PANE_FOCUS, PaneParams { pane }).await?;
         }
         PaneAction::Close { pane } => {
             conn.call(methods::PANE_CLOSE, PaneParams { pane }).await?;
