@@ -220,6 +220,14 @@ impl App {
                     self.screen_dirty = true;
                 }
             }
+            events::PANE_FOCUSED => {
+                if let Some(id) = pane {
+                    self.view.focused = Some(id);
+                    self.view.selected_folder = None;
+                    self.list_dirty = true;
+                    self.screen_dirty = true;
+                }
+            }
             _ => self.list_dirty = true,
         }
     }

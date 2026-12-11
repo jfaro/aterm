@@ -348,6 +348,25 @@ impl Server {
         Ok(moved)
     }
 
+    fn focus_pane(&self, id: PaneId) -> Result<()> {
+        let expanded = {
+            let mut inner = self.inner.lock().unwrap();
+            let folder = inner.state.get(id).ok_or_else(|| no_such_pane(id))?.folder;
+            match folder.filter(|&fid| inner.state.folder(fid).is_some_and(|f| f.collapsed)) {
+                Some(fid) => inner.state.set_folder_collapsed(fid, false).ok(),
+                None => None,
+            }
+        };
+        if let Some(info) = expanded {
+            self.emit(
+                events::FOLDER_UPDATED,
+                json!({ "folder": info.id, "info": info }),
+            );
+        }
+        self.emit(events::PANE_FOCUSED, json!({ "pane": id }));
+        Ok(())
+    }
+
     fn move_folder(&self, params: MoveFolderParams) -> Result<Value> {
         let index = self
             .inner
@@ -893,6 +912,11 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
         methods::PANE_RENAME => Ok(json!(server.rename_pane(parse(params)?)?)),
         methods::PANE_SET_ARCHIVED => Ok(json!(server.set_pane_archived(parse(params)?)?)),
         methods::PANE_MOVE => server.move_pane(parse(params)?),
+        methods::PANE_FOCUS => {
+            let p: PaneParams = parse(params)?;
+            server.focus_pane(p.pane)?;
+            Ok(json!({}))
+        }
         methods::FOLDER_LIST => Ok(json!(server.inner.lock().unwrap().state.folders())),
         methods::FOLDER_CREATE => Ok(json!(server.create_folder(parse(params)?)?)),
         methods::FOLDER_RENAME => Ok(json!(server.rename_folder(parse(params)?)?)),
@@ -1038,5 +1062,60 @@ mod tests {
             folder(json!({ "pane": 1, "index": 0, "folder": 2 })),
             Some(Some(2))
         );
+    }
+
+    #[test]
+    fn focus_pane_expands_collapsed_folder_and_emits_event() {
+        let server = Server::new(PathBuf::from("/tmp/aterm-test.sock"));
+        let folder = server
+            .create_folder(FolderNameParams {
+                name: "work".into(),
+            })
+            .unwrap();
+        server
+            .set_folder_collapsed(SetFolderCollapsedParams {
+                folder: folder.id,
+                collapsed: true,
+            })
+            .unwrap();
+        {
+            let mut inner = server.inner.lock().unwrap();
+            let id = inner.state.allocate_id();
+            inner.state.insert(PaneInfo {
+                id,
+                auto_named: true,
+                name: "sh".into(),
+                command: "shell".into(),
+                cwd: "/".into(),
+                rows: 24,
+                cols: 80,
+                agent: None,
+                status: AgentState::Unknown,
+                status_since: 0,
+                rule: None,
+                folder: Some(folder.id),
+                archived: false,
+                agent_session: None,
+                agent_args: None,
+            });
+        }
+        let mut rx = server.events.subscribe();
+
+        assert!(server.focus_pane(999).is_err());
+        server.focus_pane(1).unwrap();
+
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.event, events::FOLDER_UPDATED);
+        assert_eq!(first.data["info"]["collapsed"], false);
+
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second.event, events::PANE_FOCUSED);
+        assert_eq!(second.data["pane"], 1);
+
+        server.focus_pane(1).unwrap();
+        let third = rx.try_recv().unwrap();
+        assert_eq!(third.event, events::PANE_FOCUSED);
+        assert_eq!(third.data["pane"], 1);
+        assert!(rx.try_recv().is_err());
     }
 }

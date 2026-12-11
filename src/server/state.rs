@@ -126,6 +126,13 @@ impl AppState {
         folder.is_none_or(|id| self.folders.iter().any(|f| f.info.id == id))
     }
 
+    pub fn folder(&self, id: FolderId) -> Option<&FolderInfo> {
+        self.folders
+            .iter()
+            .find(|folder| folder.info.id == id)
+            .map(|folder| &folder.info)
+    }
+
     /// Every folder in sidebar order.
     pub fn folders(&self) -> Vec<FolderInfo> {
         self.folders.iter().map(|f| f.info.clone()).collect()
