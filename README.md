@@ -142,6 +142,10 @@ Events (`{"event": …, "data": {"pane": id, …}}`): `pane.created`, `pane.upda
 Folder events carry `{"folder": id, …}`: `folder.created`, `folder.updated`, `folder.deleted`.
 Deleting a folder also sends `pane.moved` for each of its panes.
 
+Each attached TUI client writes its focused pane to `<socket>.clients/<pid>.json`
+(`{"pid": <u32>, "tty": <string|null>, "pane": <id|null>}`) and removes the file on
+detach, so external tools can see which pane is currently visible.
+
 ### Detection manifests
 
 Each manifest is `manifests/<agent>.toml`. Rules are tried from highest

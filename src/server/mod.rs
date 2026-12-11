@@ -42,7 +42,6 @@ use crate::detect::Detectors;
 use crate::detect::Snapshot;
 use crate::detect::process;
 use crate::keys;
-use crate::opencode;
 use crate::paths;
 use crate::protocol::Event;
 use crate::protocol::FolderInfo;
@@ -101,7 +100,8 @@ pub async fn run(fresh: bool) -> Result<()> {
     eprintln!("aterm server listening on {}", socket.display());
 
     let server = Arc::new(Server::new(socket.clone()));
-    opencode::prune_stale_entries(&paths::opencode_registry_dir());
+    paths::prune_stale_entries(&paths::opencode_registry_dir());
+    paths::prune_stale_entries(&paths::client_registry_dir());
     if !fresh && let Some(saved) = session::load(&paths::session_path()) {
         server.restore(saved);
     }
@@ -772,7 +772,8 @@ fn monitor(server: &Server) {
             );
         }
         if tick.is_multiple_of(AUTOSAVE_EVERY) {
-            opencode::prune_stale_entries(&paths::opencode_registry_dir());
+            paths::prune_stale_entries(&paths::opencode_registry_dir());
+            paths::prune_stale_entries(&paths::client_registry_dir());
             server.save_session();
         }
     }

@@ -1,5 +1,6 @@
 //! The TUI: one client of the server, showing a pane list and the focused pane.
 
+mod focus;
 mod input;
 mod keybindings;
 mod render;
@@ -35,6 +36,7 @@ use ratatui::layout::Rect;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
+use crate::paths;
 use crate::protocol::Event;
 use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
@@ -58,6 +60,7 @@ use crate::protocol::params::SendTextParams;
 use crate::protocol::params::SetArchivedParams;
 use crate::protocol::params::SetFolderCollapsedParams;
 use crate::rpc::Connection;
+use focus::FocusSidecar;
 use input::PaneInput;
 use keybindings::PrefixAction;
 use keybindings::ResizeAction;
@@ -132,6 +135,7 @@ impl Command for MouseReporting {
 struct App {
     conn: Arc<Connection>,
     view: View,
+    focus: FocusSidecar,
     screen_area: Rect,
     pane_area: Rect,
     sidebar_area: Rect,
@@ -145,6 +149,7 @@ impl App {
         Self {
             conn,
             view: View::new(sidebar),
+            focus: FocusSidecar::new(paths::client_registry_dir()),
             screen_area: Rect::default(),
             pane_area: Rect::default(),
             sidebar_area: Rect::default(),
@@ -171,6 +176,7 @@ impl App {
             if self.screen_dirty {
                 self.refresh_screen().await;
             }
+            self.focus.sync(self.view.focused);
             terminal.draw(|frame| render::render(frame, &self.view, SystemTime::now()))?;
 
             // Redraws periodically so status icons animate and durations keep

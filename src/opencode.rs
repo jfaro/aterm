@@ -1,7 +1,6 @@
-//! OpenCode sessions: reading the TUI plugin registry, pruning stale entries,
-//! filtering non-TUI subcommands, and resuming conversations.
+//! OpenCode sessions: reading the TUI plugin registry, filtering non-TUI
+//! subcommands, and resuming conversations.
 
-use std::ffi::OsStr;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -74,33 +73,6 @@ fn entry(registry: &Path, pids: &[i32]) -> Option<Entry> {
         let path = registry.join(format!("{pid}.json"));
         serde_json::from_slice(&std::fs::read(path).ok()?).ok()
     })
-}
-
-/// Removes registry files whose OpenCode process is no longer alive.
-pub fn prune_stale_entries(registry: &Path) {
-    let Ok(entries) = std::fs::read_dir(registry) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension() != Some(OsStr::new("json")) {
-            continue;
-        }
-        let Some(pid) = path
-            .file_stem()
-            .and_then(OsStr::to_str)
-            .and_then(|s| s.parse::<i32>().ok())
-            .filter(|&pid| pid > 0)
-        else {
-            continue;
-        };
-        // SAFETY: signal 0 checks whether `pid` exists without sending a signal.
-        let missing = unsafe { libc::kill(pid, 0) } == -1
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if missing {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 const GLOBAL_BOOL_FLAGS: [&str; 12] = [
@@ -400,28 +372,6 @@ mod tests {
         assert_eq!(obs.session, LiveSession::Unknown);
         assert_eq!(obs.title, None);
         assert_eq!(obs.status, Some(AgentState::Working));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn prune_stale_entries_drops_dead_pids_only() {
-        let live_pid = std::process::id() as i32;
-        let dead_pid = i32::MAX;
-        let dir = registry(
-            "prune",
-            &[
-                (live_pid, r#"{"sessionId":null,"title":null}"#),
-                (dead_pid, r#"{"sessionId":null,"title":null}"#),
-            ],
-        );
-        let tmp_file = dir.join(format!("{dead_pid}.json.tmp"));
-        std::fs::write(&tmp_file, "{}").unwrap();
-
-        prune_stale_entries(&dir);
-
-        assert!(dir.join(format!("{live_pid}.json")).exists());
-        assert!(!dir.join(format!("{dead_pid}.json")).exists());
-        assert!(tmp_file.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
