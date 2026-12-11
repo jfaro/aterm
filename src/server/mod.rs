@@ -42,7 +42,10 @@ use crate::detect::Detectors;
 use crate::detect::Snapshot;
 use crate::detect::process;
 use crate::keys;
+use crate::opencode;
 use crate::paths;
+use crate::protocol::ClientId;
+use crate::protocol::ClientInfo;
 use crate::protocol::Event;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
@@ -52,6 +55,7 @@ use crate::protocol::Response;
 use crate::protocol::ServerMessage;
 use crate::protocol::events;
 use crate::protocol::methods;
+use crate::protocol::params::ClientFocusParams;
 use crate::protocol::params::CreatePaneParams;
 use crate::protocol::params::FolderNameParams;
 use crate::protocol::params::FolderParams;
@@ -100,8 +104,7 @@ pub async fn run(fresh: bool) -> Result<()> {
     eprintln!("aterm server listening on {}", socket.display());
 
     let server = Arc::new(Server::new(socket.clone()));
-    paths::prune_stale_entries(&paths::opencode_registry_dir());
-    paths::prune_stale_entries(&paths::client_registry_dir());
+    opencode::prune_stale_entries(&paths::opencode_registry_dir());
     if !fresh && let Some(saved) = session::load(&paths::session_path()) {
         server.restore(saved);
     }
@@ -169,6 +172,24 @@ struct Server {
 struct Inner {
     state: AppState,
     runtimes: HashMap<PaneId, PaneRuntime>,
+    clients: HashMap<ClientId, ClientInfo>,
+    next_client_id: ClientId,
+}
+
+struct ClientRegistration {
+    server: Arc<Server>,
+    id: ClientId,
+}
+
+impl Drop for ClientRegistration {
+    fn drop(&mut self) {
+        let mut inner = self
+            .server
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.clients.remove(&self.id);
+    }
 }
 
 impl Server {
@@ -181,6 +202,35 @@ impl Server {
             shutdown: Notify::new(),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    fn register_client(self: &Arc<Self>) -> ClientRegistration {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_client_id += 1;
+        let id = inner.next_client_id;
+        ClientRegistration {
+            server: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn set_client_focus(&self, id: ClientId, params: ClientFocusParams) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.clients.insert(
+            id,
+            ClientInfo {
+                id,
+                tty: params.tty,
+                pane: params.pane,
+            },
+        );
+    }
+
+    fn list_clients(&self) -> Vec<ClientInfo> {
+        let inner = self.inner.lock().unwrap();
+        let mut clients: Vec<ClientInfo> = inner.clients.values().cloned().collect();
+        clients.sort_by_key(|client| client.id);
+        clients
     }
 
     fn emit(&self, event: &str, data: Value) {
@@ -772,14 +822,14 @@ fn monitor(server: &Server) {
             );
         }
         if tick.is_multiple_of(AUTOSAVE_EVERY) {
-            paths::prune_stale_entries(&paths::opencode_registry_dir());
-            paths::prune_stale_entries(&paths::client_registry_dir());
+            opencode::prune_stale_entries(&paths::opencode_registry_dir());
             server.save_session();
         }
     }
 }
 
 async fn handle_client(server: Arc<Server>, stream: UnixStream) {
+    let registration = server.register_client();
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
     let writer = tokio::spawn(async move {
@@ -825,7 +875,8 @@ async fn handle_client(server: Arc<Server>, stream: UnixStream) {
             }
             // Everything else runs in order, so keystrokes are never reordered.
             _ => {
-                let result = dispatch(&server, &request.method, request.params).await;
+                let result =
+                    dispatch(&server, registration.id, &request.method, request.params).await;
                 let _ = tx.send(to_response(id, result));
             }
         }
@@ -854,13 +905,23 @@ async fn forward_events(
     }
 }
 
-async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value> {
+async fn dispatch(
+    server: &Server,
+    client_id: ClientId,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
     match method {
         methods::SERVER_PING => Ok(json!({ "version": env!("CARGO_PKG_VERSION") })),
         methods::SERVER_STOP => {
             server.shutdown.notify_one();
             Ok(json!({}))
         }
+        methods::CLIENT_SET_FOCUS => {
+            server.set_client_focus(client_id, parse(params)?);
+            Ok(json!({}))
+        }
+        methods::CLIENT_LIST => Ok(json!(server.list_clients())),
         methods::PANE_CREATE => Ok(json!(server.create_pane(parse(params)?)?)),
         methods::PANE_LIST => Ok(json!(server.inner.lock().unwrap().state.list())),
         methods::PANE_GET => {
@@ -1118,5 +1179,98 @@ mod tests {
         assert_eq!(third.event, events::PANE_FOCUSED);
         assert_eq!(third.data["pane"], 1);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn client_set_focus_registers_updates_and_lists_sorted_by_id() {
+        let server = Arc::new(Server::new(PathBuf::from("/tmp/aterm-test.sock")));
+        let first = server.register_client();
+        let transient = server.register_client();
+        let second = server.register_client();
+
+        assert!(server.list_clients().is_empty());
+
+        dispatch(
+            &server,
+            second.id,
+            methods::CLIENT_SET_FOCUS,
+            json!({ "tty": "/dev/ttys002", "pane": 2 }),
+        )
+        .await
+        .unwrap();
+        dispatch(
+            &server,
+            first.id,
+            methods::CLIENT_SET_FOCUS,
+            json!({ "tty": "/dev/ttys001", "pane": null }),
+        )
+        .await
+        .unwrap();
+        dispatch(
+            &server,
+            first.id,
+            methods::CLIENT_SET_FOCUS,
+            json!({ "tty": "/dev/ttys001", "pane": 1 }),
+        )
+        .await
+        .unwrap();
+
+        let listed: Vec<ClientInfo> = serde_json::from_value(
+            dispatch(&server, transient.id, methods::CLIENT_LIST, json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                ClientInfo {
+                    id: first.id,
+                    tty: Some("/dev/ttys001".into()),
+                    pane: Some(1),
+                },
+                ClientInfo {
+                    id: second.id,
+                    tty: Some("/dev/ttys002".into()),
+                    pane: Some(2),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dropping_client_registration_removes_client_immediately() {
+        let server = Arc::new(Server::new(PathBuf::from("/tmp/aterm-test.sock")));
+        let first = server.register_client();
+        let second = server.register_client();
+
+        server.set_client_focus(
+            first.id,
+            ClientFocusParams {
+                tty: Some("/dev/ttys001".into()),
+                pane: Some(1),
+            },
+        );
+        server.set_client_focus(
+            second.id,
+            ClientFocusParams {
+                tty: None,
+                pane: Some(2),
+            },
+        );
+        assert_eq!(server.list_clients().len(), 2);
+
+        drop(first);
+        assert_eq!(
+            server.list_clients(),
+            vec![ClientInfo {
+                id: second.id,
+                tty: None,
+                pane: Some(2),
+            }]
+        );
+
+        drop(second);
+        assert!(server.list_clients().is_empty());
     }
 }

@@ -16,6 +16,7 @@ use crate::detect::AgentState;
 
 pub type PaneId = u32;
 pub type FolderId = u32;
+pub type ClientId = u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -139,6 +140,19 @@ pub struct FolderInfo {
     pub collapsed: bool,
 }
 
+/// An attached TUI client reporting its focused pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    /// Unique for the server's lifetime; never reused.
+    pub id: ClientId,
+
+    /// Controlling terminal device path, if stdin is a TTY.
+    pub tty: Option<String>,
+
+    /// Pane currently focused by this client, or `None` when no pane exists.
+    pub pane: Option<PaneId>,
+}
+
 /// Milliseconds since the Unix epoch, saturating at zero for pre-epoch clocks.
 pub fn unix_millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -179,6 +193,10 @@ pub mod methods {
     pub const FOLDER_SET_COLLAPSED: &str = "folder.set_collapsed";
     pub const FOLDER_MOVE: &str = "folder.move";
     pub const FOLDER_DELETE: &str = "folder.delete";
+
+    // Client actions.
+    pub const CLIENT_SET_FOCUS: &str = "client.set_focus";
+    pub const CLIENT_LIST: &str = "client.list";
 }
 
 /// Request param shapes, shared by clients (which build and serialize them)
@@ -303,6 +321,12 @@ pub mod params {
         pub pane: PaneId,
         pub status: AgentState,
         pub timeout_ms: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ClientFocusParams {
+        pub tty: Option<String>,
+        pub pane: Option<PaneId>,
     }
 
     /// Wraps a field that is present, even as `null`, in `Some`, so that with

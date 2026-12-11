@@ -1,12 +1,12 @@
 //! The TUI: one client of the server, showing a pane list and the focused pane.
 
-mod focus;
 mod input;
 mod keybindings;
 mod render;
 mod selection;
 mod view;
 
+use std::ffi::CStr;
 use std::io::Write;
 use std::io::stdout;
 use std::sync::Arc;
@@ -36,7 +36,6 @@ use ratatui::layout::Rect;
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use crate::paths;
 use crate::protocol::Event;
 use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
@@ -44,6 +43,7 @@ use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
 use crate::protocol::events;
 use crate::protocol::methods;
+use crate::protocol::params::ClientFocusParams;
 use crate::protocol::params::CreatePaneParams;
 use crate::protocol::params::FolderNameParams;
 use crate::protocol::params::FolderParams;
@@ -60,7 +60,6 @@ use crate::protocol::params::SendTextParams;
 use crate::protocol::params::SetArchivedParams;
 use crate::protocol::params::SetFolderCollapsedParams;
 use crate::rpc::Connection;
-use focus::FocusSidecar;
 use input::PaneInput;
 use keybindings::PrefixAction;
 use keybindings::ResizeAction;
@@ -82,6 +81,8 @@ const TOAST_DURATION: Duration = Duration::from_millis(1500);
 
 /// Lines scrolled per wheel notch.
 const WHEEL_LINES: usize = 3;
+
+const TTY_BUF_LEN: usize = 1024;
 
 pub async fn attach(sidebar_width: u16) -> Result<()> {
     // A pane's shell inherits the server's socket, so attaching from inside one
@@ -135,7 +136,8 @@ impl Command for MouseReporting {
 struct App {
     conn: Arc<Connection>,
     view: View,
-    focus: FocusSidecar,
+    tty: Option<String>,
+    reported_focus: Option<Option<PaneId>>,
     screen_area: Rect,
     pane_area: Rect,
     sidebar_area: Rect,
@@ -149,7 +151,8 @@ impl App {
         Self {
             conn,
             view: View::new(sidebar),
-            focus: FocusSidecar::new(paths::client_registry_dir()),
+            tty: tty_for_fd(libc::STDIN_FILENO),
+            reported_focus: None,
             screen_area: Rect::default(),
             pane_area: Rect::default(),
             sidebar_area: Rect::default(),
@@ -176,7 +179,7 @@ impl App {
             if self.screen_dirty {
                 self.refresh_screen().await;
             }
-            self.focus.sync(self.view.focused);
+            self.sync_focus().await;
             terminal.draw(|frame| render::render(frame, &self.view, SystemTime::now()))?;
 
             // Redraws periodically so status icons animate and durations keep
@@ -797,6 +800,36 @@ impl App {
         self.view.scrollback = scrollback;
         self.view.alternate_screen = alternate_screen;
     }
+
+    async fn sync_focus(&mut self) {
+        if self.reported_focus == Some(self.view.focused) {
+            return;
+        }
+        let params = ClientFocusParams {
+            tty: self.tty.clone(),
+            pane: self.view.focused,
+        };
+        if self
+            .conn
+            .call(methods::CLIENT_SET_FOCUS, params)
+            .await
+            .is_ok()
+        {
+            self.reported_focus = Some(self.view.focused);
+        }
+    }
+}
+
+fn tty_for_fd(fd: libc::c_int) -> Option<String> {
+    let mut buf = [0 as libc::c_char; TTY_BUF_LEN];
+    // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+    let rc = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `ttyname_r` returned 0, so `buf` holds a NUL-terminated C string.
+    let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    name.to_str().ok().map(str::to_owned)
 }
 
 /// Reads terminal events on a dedicated thread, which exits once the receiver is dropped.
@@ -819,4 +852,14 @@ fn spawn_terminal_reader() -> mpsc::UnboundedReceiver<event::Event> {
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tty_for_fd_returns_none_for_invalid_fd() {
+        assert_eq!(tty_for_fd(-1), None);
+    }
 }
