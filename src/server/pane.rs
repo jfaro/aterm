@@ -21,8 +21,6 @@ use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::native_pty_system;
 
-use vt100_server as vt;
-
 use super::history;
 use super::history::EraseScanner;
 use super::history::History;
@@ -58,7 +56,7 @@ struct InputState {
 pub struct Terminal {
     /// Emulator state; locked briefly for every write and read.
     /// Keeps no scrollback itself; rows that scroll off go to `TerminalCallbacks::history`.
-    parser: Mutex<vt::Parser<TerminalCallbacks>>,
+    parser: Mutex<vt100::Parser<TerminalCallbacks>>,
 
     /// Bumped after every chunk of output; observers compare it to detect change.
     output_seq: AtomicU64,
@@ -89,26 +87,26 @@ struct TerminalCallbacks {
     sync_active: bool,
 }
 
-impl vt::Callbacks for TerminalCallbacks {
-    fn on_scroll(&mut self, row: vt::capture::RowContents<'_>, alternate_screen: bool) {
+impl vt100::Callbacks for TerminalCallbacks {
+    fn on_scroll(&mut self, row: vt100::capture::RowContents<'_>, alternate_screen: bool) {
         // The alternate screen keeps no history.
         if alternate_screen {
             return;
         }
         self.row_text.clear();
-        let mut state = vt::capture::BasicFormattedCaptureState::new();
+        let mut state = vt100::capture::BasicFormattedCaptureState::new();
         let _ = row.write_formatted_basic(&mut self.row_text, &mut state);
         let wrapped = !starts_new_line(&row, &mut state);
         self.history.push(&self.row_text, wrapped);
     }
 
-    fn set_window_title(&mut self, _: &mut vt::Screen, title: &[u8]) {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title).into_owned();
     }
 
     fn unhandled_csi(
         &mut self,
-        screen: &mut vt::Screen,
+        screen: &mut vt100::Screen,
         i1: Option<u8>,
         i2: Option<u8>,
         params: &[&[u16]],
@@ -141,17 +139,17 @@ impl vt::Callbacks for TerminalCallbacks {
 }
 
 /// DECRQM status code for a DEC private mode: `1` set, `2` reset, `0` unrecognized.
-fn dec_mode_status(screen: &vt::Screen, mode: u16, sync_active: bool) -> u8 {
+fn dec_mode_status(screen: &vt100::Screen, mode: u16, sync_active: bool) -> u8 {
     let set = match mode {
         1 => screen.application_cursor(),
-        9 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::Press,
+        9 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::Press,
         25 => !screen.hide_cursor(),
         47 | 1049 => screen.alternate_screen(),
-        1000 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::PressRelease,
-        1002 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::ButtonMotion,
-        1003 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::AnyMotion,
-        1005 => screen.mouse_protocol_encoding() == vt::MouseProtocolEncoding::Utf8,
-        1006 => screen.mouse_protocol_encoding() == vt::MouseProtocolEncoding::Sgr,
+        1000 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::PressRelease,
+        1002 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::ButtonMotion,
+        1003 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion,
+        1005 => screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Utf8,
+        1006 => screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr,
         2004 => screen.bracketed_paste(),
         2026 => sync_active,
         _ => return 0,
@@ -163,8 +161,8 @@ fn dec_mode_status(screen: &vt::Screen, mode: u16, sync_active: bool) -> u8 {
 /// wrap. vt100 only exposes this as the newline it writes before the next row,
 /// so write `row` again with the same state and stop at the first output.
 fn starts_new_line(
-    row: &vt::capture::RowContents<'_>,
-    state: &mut vt::capture::BasicFormattedCaptureState,
+    row: &vt100::capture::RowContents<'_>,
+    state: &mut vt100::capture::BasicFormattedCaptureState,
 ) -> bool {
     struct FirstOutput(bool);
     impl std::fmt::Write for FirstOutput {
@@ -195,7 +193,7 @@ pub struct AnsiSnapshot {
 impl Terminal {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: Mutex::new(vt::Parser::new_with_callbacks(
+            parser: Mutex::new(vt100::Parser::new_with_callbacks(
                 non_zero(rows),
                 non_zero(cols),
                 0,
@@ -401,7 +399,7 @@ impl Terminal {
 /// terminal of the same size: history rows on top, then the top of the live
 /// screen. Soft-wrapped rows flow into the next row, as vt100 itself draws
 /// them, so a client still joins them when copying.
-fn history_view(screen: &vt::Screen, history: &History, scrollback: usize) -> String {
+fn history_view(screen: &vt100::Screen, history: &History, scrollback: usize) -> String {
     let (rows, cols) = screen.size();
     let (rows, cols) = (usize::from(rows.get()), cols.get());
     let from_history = scrollback.min(rows);
@@ -412,14 +410,17 @@ fn history_view(screen: &vt::Screen, history: &History, scrollback: usize) -> St
     let mut flow = false;
     for i in 0..from_history {
         let (line, wrapped) = history.line(first + i);
-        let (text, width) = history::clip(line, cols);
+        let clipped = history::clip(line, cols);
         if !flow {
             let _ = write!(out, "\x1b[{};1H", i + 1);
         }
         out.push_str("\x1b[m");
-        out.push_str(text);
+        out.push_str(clipped.text);
+        if clipped.unclosed_hyperlink {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
         // A row cut short by a narrower pane no longer continues into the next.
-        flow = wrapped && width == cols && text.len() == line.len();
+        flow = wrapped && clipped.width == cols && clipped.text.len() == line.len();
     }
     // vt100 draws a row that continues a wrap without moving the cursor first,
     // except the top row, which it draws as if nothing came before it. That only
@@ -437,7 +438,7 @@ fn history_view(screen: &vt::Screen, history: &History, scrollback: usize) -> St
         out.push_str(&row);
         flow = screen.row_wrapped(r as u16);
     }
-    out.push_str("\x1b[m");
+    out.push_str("\x1b[m\x1b]8;;\x1b\\");
     out.push_str(&screen.input_mode_formatted());
     out
 }
@@ -800,10 +801,12 @@ mod tests {
     use super::SCROLLBACK_LINES;
     use super::SpawnMode;
     use super::Terminal;
+    use super::non_zero;
 
     /// Output covering what history views must reproduce: SGR colors (16, 256
     /// and RGB) left on across line ends, bold, italic, underline and inverse,
     /// backgrounds filled to the edge, wide characters, soft-wrapped lines,
+    /// OSC 8 hyperlinks (combined with SGR and soft-wrapped across rows),
     /// tabs, blank lines, and an alternate-screen session that must stay out of
     /// the history.
     fn mixed_output(lines: usize, rows: usize, cols: usize) -> Vec<u8> {
@@ -817,7 +820,7 @@ mod tests {
         let mut out = String::new();
         for i in 0..lines {
             let word = ["pane", "scrollback", "row", "cell", "agent", "build"][next(6) as usize];
-            match next(12) {
+            match next(14) {
                 0 => out.push_str(&format!("{word} {i} plain text")),
                 // Left on: colors the next lines too until a later reset.
                 1 => out.push_str(&format!("\x1b[31m{word} red and left on")),
@@ -835,6 +838,24 @@ mod tests {
                 8 => out.push_str(&format!("\t{word}\t\x1b[0m{i}")),
                 9 => out.push_str(&"=".repeat(cols)),
                 10 => {}
+                // SGR combined with OSC 8, including an SGR reset mid-link.
+                11 => out.push_str(&format!(
+                    "\x1b]8;id=sgr{i};https://example.com/{word};n={i}\x1b\\\x1b[1;34m{word}\x1b[0m link\x1b]8;;\x1b\\ tail"
+                )),
+                // Soft-wrapped multiline OSC 8 hyperlink with explicit and synthesized IDs.
+                12 => {
+                    let len = cols + 1 + next(cols as u64) as usize;
+                    let text: String = (0..len).map(|j| (b'a' + (j % 26) as u8) as char).collect();
+                    if i.is_multiple_of(2) {
+                        out.push_str(&format!(
+                            "\x1b]8;id=wrap{i};https://example.com/wrap/{i}\x1b\\\x1b[32m{text}\x1b]8;;\x1b\\\x1b[0m"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "\x1b]8;;https://example.com/auto/{i}\x1b\\{text}\x1b]8;;\x1b\\"
+                        ));
+                    }
+                }
                 _ => out.push_str(&format!("\x1b[0m    {word} indented")),
             }
             out.push_str("\r\n");
@@ -849,9 +870,9 @@ mod tests {
         out.into_bytes()
     }
 
-    /// vt100 0.16 kept history itself; it is the reference for history views.
+    /// vt100 can keep history itself; it is the reference for history views.
     fn reference(rows: u16, cols: u16) -> vt100::Parser {
-        vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
+        vt100::Parser::new(non_zero(rows), non_zero(cols), SCROLLBACK_LINES)
     }
 
     fn feed(terminal: &Terminal, reference: &mut vt100::Parser, bytes: &[u8]) {
@@ -863,7 +884,7 @@ mod tests {
     }
 
     /// Draws both sides' `pane.read` bytes the way the client does, on a fresh
-    /// parser, and compares every cell and soft-wrap flag at each offset.
+    /// parser, and compares every cell, hyperlink, and soft-wrap flag at each offset.
     fn assert_history_views_match(terminal: &Terminal, reference: &mut vt100::Parser, step: usize) {
         let (rows, cols) = reference.screen().size();
         reference.screen_mut().set_scrollback(usize::MAX);
@@ -879,25 +900,27 @@ mod tests {
         let mut diffs = Vec::new();
         let offsets = (0..=max)
             .step_by(step)
-            .chain(max.saturating_sub(rows as usize)..=max);
+            .chain(max.saturating_sub(usize::from(rows.get()))..=max);
         for k in offsets {
             reference.screen_mut().set_scrollback(k);
-            let want = draw(&reference.screen().state_formatted());
+            let want = draw(reference.screen().state_formatted().as_bytes());
             reference.screen_mut().set_scrollback(0);
             let snapshot = terminal.ansi(k);
             assert_eq!(snapshot.scrollback, k);
             let got = draw(&snapshot.ansi);
             let (want, got) = (want.screen(), got.screen());
-            for row in 0..rows {
+            for row in 0..rows.get() {
                 if want.row_wrapped(row) != got.row_wrapped(row) {
                     diffs.push(format!(
                         "offset {k} row {row}: wrapped {}",
                         want.row_wrapped(row)
                     ));
                 }
-                for col in 0..cols {
+                for col in 0..cols.get() {
                     let (a, b) = (want.cell(row, col).unwrap(), got.cell(row, col).unwrap());
                     let blank = |c: &vt100::Cell| c.contents().trim().is_empty();
+                    let want_link = want.hyperlink(row, col);
+                    let got_link = got.hyperlink(row, col);
                     // On a blank cell only the background, inverse and underline show.
                     let same = blank(a) == blank(b)
                         && (blank(a) || a.contents() == b.contents())
@@ -909,10 +932,11 @@ mod tests {
                                 && a.bold() == b.bold()
                                 && a.dim() == b.dim()
                                 && a.italic() == b.italic()))
-                        && a.is_wide() == b.is_wide();
+                        && a.is_wide() == b.is_wide()
+                        && want_link == got_link;
                     if !same {
                         diffs.push(format!(
-                            "offset {k} row {row} col {col}: want {a:?} got {b:?}"
+                            "offset {k} row {row} col {col}: want {a:?} ({want_link:?}) got {b:?} ({got_link:?})"
                         ));
                     }
                 }
@@ -963,13 +987,92 @@ mod tests {
             &mixed_output(120, rows.into(), cols.into()),
         );
         terminal.resize(rows, 25);
-        reference.screen_mut().set_size(rows, 25);
+        reference
+            .screen_mut()
+            .set_size(non_zero(rows), non_zero(25));
         feed(
             &terminal,
             &mut reference,
             &mixed_output(50, rows.into(), 25),
         );
         assert_history_views_match(&terminal, &mut reference, 1);
+    }
+
+    #[test]
+    fn history_preserves_wrapped_osc8_hyperlinks_and_clips_without_bleed() {
+        let terminal = Terminal::new(3, 12);
+        terminal.process(
+            b"\x1b]8;id=w1;https://wrap.example/path;a=1\x1b\\abcdefghijklmno\x1b]8;;\x1b\\\r\n\
+              \x1b]8;;https://auto.example\x1b\\123456789012345\x1b]8;;\x1b\\\r\n\
+              plain row\r\n\
+              live 1\r\n\
+              live 2\r\n\
+              live 3",
+        );
+
+        let full = terminal.ansi(5);
+        assert_eq!(full.scrollback, 5);
+        let mut wide = vt100::Parser::new(non_zero(3), non_zero(12), 0);
+        wide.process(&full.ansi);
+        let wide_screen = wide.screen();
+        assert_eq!(wide_screen.active_hyperlink(), None);
+        assert!(wide_screen.row_wrapped(0));
+        let explicit = vt100::Hyperlink {
+            id: "w1".into(),
+            uri: "https://wrap.example/path;a=1".into(),
+        };
+        for col in 0..12 {
+            assert_eq!(wide_screen.hyperlink(0, col), Some(&explicit));
+        }
+        for col in 0..3 {
+            assert_eq!(wide_screen.hyperlink(1, col), Some(&explicit));
+        }
+        assert_eq!(wide_screen.hyperlink(1, 3), None);
+
+        // Next wrapped link starts on row 2 and wraps onto row 3 (view at offset 3).
+        let mid = terminal.ansi(3);
+        let mut wide_mid = vt100::Parser::new(non_zero(3), non_zero(12), 0);
+        wide_mid.process(&mid.ansi);
+        let mid_screen = wide_mid.screen();
+        assert_eq!(mid_screen.active_hyperlink(), None);
+        assert!(mid_screen.row_wrapped(0));
+        let auto_link = mid_screen
+            .hyperlink(0, 0)
+            .expect("synthesized link")
+            .clone();
+        assert_eq!(auto_link.uri(), "https://auto.example");
+        assert!(!auto_link.id().is_empty());
+        for col in 0..12 {
+            assert_eq!(mid_screen.hyperlink(0, col), Some(&auto_link));
+        }
+        for col in 0..3 {
+            assert_eq!(mid_screen.hyperlink(1, col), Some(&auto_link));
+        }
+        assert_eq!(mid_screen.hyperlink(1, 3), None);
+        for col in 0..12 {
+            assert_eq!(mid_screen.hyperlink(2, col), None);
+        }
+
+        // Narrowing clips stored OSC 8 rows mid-hyperlink without bleeding into later rows.
+        terminal.resize(3, 6);
+        let narrowed = terminal.ansi(3);
+        let mut narrow = vt100::Parser::new(non_zero(3), non_zero(6), 0);
+        narrow.process(&narrowed.ansi);
+        let narrow_screen = narrow.screen();
+        assert_eq!(narrow_screen.active_hyperlink(), None);
+        assert!(!narrow_screen.row_wrapped(0));
+        for col in 0..6 {
+            assert_eq!(narrow_screen.hyperlink(0, col), Some(&auto_link));
+        }
+        for col in 0..3 {
+            assert_eq!(narrow_screen.hyperlink(1, col), Some(&auto_link));
+        }
+        for col in 3..6 {
+            assert_eq!(narrow_screen.hyperlink(1, col), None);
+        }
+        for col in 0..6 {
+            assert_eq!(narrow_screen.hyperlink(2, col), None);
+        }
     }
 
     /// vt100 0.16 drew a soft-wrapped history row that is now narrower than the
@@ -979,7 +1082,7 @@ mod tests {
         let terminal = Terminal::new(2, 4);
         terminal.process(b"abcdefgh\r\nend\r\n");
         terminal.resize(2, 10);
-        let mut client = vt100::Parser::new(2, 10, 0);
+        let mut client = vt100::Parser::new(non_zero(2), non_zero(10), 0);
         client.process(&terminal.ansi(3).ansi);
         let rows: Vec<String> = client.screen().rows(0, 10).collect();
         assert_eq!(rows, ["abcd", "efgh"]);

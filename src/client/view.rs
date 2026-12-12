@@ -1,5 +1,6 @@
 //! Client presentation state: pure data, mutated only by the event loop.
 
+use std::num::NonZeroU16;
 use std::time::SystemTime;
 
 use ratatui::layout::Constraint;
@@ -204,7 +205,7 @@ impl View {
             folders: Vec::new(),
             focused: None,
             selected_folder: None,
-            screen: vt100::Parser::new(1, 1, 0),
+            screen: vt100::Parser::new(NonZeroU16::MIN, NonZeroU16::MIN, 0),
             screen_pane: None,
             scrollback: 0,
             alternate_screen: false,
