@@ -95,27 +95,6 @@ const TTY_BUF_LEN: usize = 1024;
 
 type ClientTerminal = Terminal<HyperlinkBackend<Stdout>>;
 
-fn init_terminal() -> Result<ClientTerminal> {
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(stdout(), CloseHyperlink);
-        ratatui::restore();
-        hook(info);
-    }));
-    enable_raw_mode()?;
-    if let Err(err) = execute!(stdout(), EnterAlternateScreen) {
-        let _ = disable_raw_mode();
-        return Err(err.into());
-    }
-    match Terminal::new(HyperlinkBackend::new(stdout())) {
-        Ok(terminal) => Ok(terminal),
-        Err(err) => {
-            ratatui::restore();
-            Err(err.into())
-        }
-    }
-}
-
 pub async fn attach(sidebar_width: u16) -> Result<()> {
     // A pane's shell inherits the server's socket, so attaching from inside one
     // would render the TUI into itself.
@@ -934,6 +913,27 @@ impl App {
             .is_ok()
         {
             self.reported_focus = Some(self.view.focused);
+        }
+    }
+}
+
+fn init_terminal() -> Result<ClientTerminal> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), CloseHyperlink);
+        ratatui::restore();
+        hook(info);
+    }));
+    enable_raw_mode()?;
+    if let Err(err) = execute!(stdout(), EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        return Err(err.into());
+    }
+    match Terminal::new(HyperlinkBackend::new(stdout())) {
+        Ok(terminal) => Ok(terminal),
+        Err(err) => {
+            ratatui::restore();
+            Err(err.into())
         }
     }
 }

@@ -5,12 +5,11 @@ use std::io::Write;
 use std::io::{self};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
 use crossterm::Command;
-use crossterm::cursor::Hide;
 use crossterm::cursor::MoveTo;
-use crossterm::cursor::Show;
 use crossterm::execute;
 use crossterm::queue;
 use crossterm::style::Attribute as CrosstermAttribute;
@@ -22,11 +21,11 @@ use crossterm::style::SetBackgroundColor;
 use crossterm::style::SetColors;
 use crossterm::style::SetForegroundColor;
 use crossterm::style::SetUnderlineColor;
-use crossterm::terminal::Clear;
-use crossterm::terminal::{self};
 use ratatui::Frame;
 use ratatui::backend::Backend;
 use ratatui::backend::ClearType;
+use ratatui::backend::CrosstermBackend;
+use ratatui::backend::IntoCrossterm;
 use ratatui::backend::WindowSize;
 use ratatui::buffer::Buffer;
 use ratatui::buffer::Cell;
@@ -40,14 +39,12 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::protocol::PaneId;
 
-const CLOSE_HYPERLINK_SEQ: &str = "\x1b]8;;\x1b\\";
-
 /// Crossterm command that closes any active OSC 8 hyperlink in the outer terminal.
 pub struct CloseHyperlink;
 
 impl Command for CloseHyperlink {
     fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        f.write_str(CLOSE_HYPERLINK_SEQ)
+        f.write_str("\x1b]8;;\x1b\\")
     }
 }
 
@@ -59,8 +56,7 @@ pub struct ResolvedLink {
 }
 
 impl ResolvedLink {
-    /// Creates a resolved hyperlink from an explicit `id` and `uri`.
-    pub fn new(id: impl Into<String>, uri: impl Into<String>) -> Self {
+    fn new(id: impl Into<String>, uri: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             uri: uri.into(),
@@ -70,16 +66,6 @@ impl ResolvedLink {
     /// Scopes a pane cell's hyperlink identifier to `pane_id` so links never merge across panes.
     pub fn for_pane(pane_id: PaneId, link: &vt100::Hyperlink) -> Self {
         Self::new(format!("p{pane_id}-{}", link.id()), link.uri())
-    }
-
-    /// Returns the hyperlink identifier.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Returns the hyperlink target URI.
-    pub fn uri(&self) -> &str {
-        &self.uri
     }
 }
 
@@ -103,8 +89,7 @@ impl LinkGrid {
         }
     }
 
-    /// Resizes the grid and clears every cell to `None`, reusing existing capacity when possible.
-    pub fn resize_clear(&mut self, width: u16, height: u16) {
+    fn resize_clear(&mut self, width: u16, height: u16) {
         self.width = width;
         self.height = height;
         let len = usize::from(width) * usize::from(height);
@@ -112,8 +97,7 @@ impl LinkGrid {
         self.cells.resize(len, None);
     }
 
-    /// Clears every cell in the grid to `None` without changing its dimensions.
-    pub fn clear(&mut self) {
+    fn clear(&mut self) {
         self.cells.fill(None);
     }
 
@@ -141,10 +125,9 @@ impl LinkGrid {
         }
     }
 
-    /// Returns the hyperlink attached to cell `(x, y)`, if any.
-    pub fn get(&self, x: u16, y: u16) -> Option<&ResolvedLink> {
+    fn get(&self, x: u16, y: u16) -> Option<&Arc<ResolvedLink>> {
         if x < self.width && y < self.height {
-            self.cells[self.index(x, y)].as_deref()
+            self.cells[self.index(x, y)].as_ref()
         } else {
             None
         }
@@ -152,7 +135,7 @@ impl LinkGrid {
 
     /// Marks cells whose hyperlink changed relative to `previous` with
     /// [`CellDiffOption::AlwaysUpdate`] so ratatui's buffer diff emits link-only updates.
-    pub fn mark_changed_cells(&self, previous: &Self, buffer: &mut Buffer) {
+    fn mark_changed_cells(&self, previous: &Self, buffer: &mut Buffer) {
         let same_size = self.width == previous.width && self.height == previous.height;
         let area = buffer.area;
         for y in area.top()..area.bottom() {
@@ -177,12 +160,8 @@ impl LinkGrid {
                         let cell_width = cell.symbol().width().max(1) as u16;
                         let span_end = x.saturating_add(cell_width).min(area.right());
                         let changed = (x..span_end).any(|col| {
-                            let prev = if same_size {
-                                previous.get(col, y)
-                            } else {
-                                None
-                            };
-                            self.get(col, y) != prev
+                            let prev = same_size.then(|| previous.get(col, y)).flatten();
+                            !links_equal(self.get(col, y), prev)
                         });
                         if changed {
                             cell.set_diff_option(CellDiffOption::AlwaysUpdate);
@@ -218,19 +197,24 @@ impl LinkBuffer {
         frame: &mut Frame,
         render_fn: impl FnOnce(&mut Frame, &mut LinkGrid),
     ) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.lock();
         let area = frame.area();
         state.next.resize_clear(area.right(), area.bottom());
         render_fn(frame, &mut state.next);
         let LinkState { prev, next } = &*state;
         next.mark_changed_cells(prev, frame.buffer_mut());
     }
+
+    fn lock(&self) -> MutexGuard<'_, LinkState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Ratatui [`Backend`] writing Crossterm escape sequences plus OSC 8 hyperlinks.
 pub struct HyperlinkBackend<W: Write> {
-    writer: W,
+    inner: CrosstermBackend<W>,
     links: LinkBuffer,
+    #[cfg(test)]
     fixed_size: Option<Size>,
 }
 
@@ -238,8 +222,9 @@ impl<W: Write> HyperlinkBackend<W> {
     /// Creates a new backend writing to `writer` and querying the live terminal for size.
     pub fn new(writer: W) -> Self {
         Self {
-            writer,
+            inner: CrosstermBackend::new(writer),
             links: LinkBuffer::default(),
+            #[cfg(test)]
             fixed_size: None,
         }
     }
@@ -248,16 +233,10 @@ impl<W: Write> HyperlinkBackend<W> {
     #[cfg(test)]
     pub fn with_size(writer: W, width: u16, height: u16) -> Self {
         Self {
-            writer,
+            inner: CrosstermBackend::new(writer),
             links: LinkBuffer::default(),
             fixed_size: Some(Size::new(width, height)),
         }
-    }
-
-    /// Returns a reference to the underlying writer.
-    #[cfg(test)]
-    pub fn writer(&self) -> &W {
-        &self.writer
     }
 
     /// Returns a cloned handle to the shared [`LinkBuffer`].
@@ -273,41 +252,37 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
     where
         I: Iterator<Item = (u16, u16, &'a Cell)>,
     {
-        let mut state = self
-            .links
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.links.lock();
         let mut fg = Color::Reset;
         let mut bg = Color::Reset;
         let mut underline_color = Color::Reset;
         let mut modifier = Modifier::empty();
         let mut last_pos: Option<Position> = None;
-        let mut active_link: Option<&ResolvedLink> = None;
+        let mut active_link: Option<&Arc<ResolvedLink>> = None;
 
         let write_result = (|| -> io::Result<()> {
             for (x, y, cell) in content {
                 let desired_link = state.next.get(x, y);
-                if desired_link != active_link {
+                if !links_equal(desired_link, active_link) {
                     active_link =
-                        write_hyperlink_transition(&mut self.writer, active_link, desired_link)?;
+                        write_hyperlink_transition(&mut self.inner, active_link, desired_link)?;
                 }
 
                 if !matches!(last_pos, Some(p) if x == p.x + 1 && y == p.y) {
-                    queue!(self.writer, MoveTo(x, y))?;
+                    queue!(self.inner, MoveTo(x, y))?;
                 }
                 last_pos = Some(Position { x, y });
 
                 if cell.modifier != modifier {
-                    queue_modifier_diff(&mut self.writer, modifier, cell.modifier)?;
+                    queue_modifier_diff(&mut self.inner, modifier, cell.modifier)?;
                     modifier = cell.modifier;
                 }
                 if cell.fg != fg || cell.bg != bg {
                     queue!(
-                        self.writer,
+                        self.inner,
                         SetColors(CrosstermColors::new(
-                            to_crossterm_color(cell.fg),
-                            to_crossterm_color(cell.bg),
+                            cell.fg.into_crossterm(),
+                            cell.bg.into_crossterm(),
                         ))
                     )?;
                     fg = cell.fg;
@@ -315,21 +290,21 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
                 }
                 if cell.underline_color != underline_color {
                     queue!(
-                        self.writer,
-                        SetUnderlineColor(to_crossterm_color(cell.underline_color))
+                        self.inner,
+                        SetUnderlineColor(cell.underline_color.into_crossterm())
                     )?;
                     underline_color = cell.underline_color;
                 }
 
-                queue!(self.writer, Print(cell.symbol()))?;
+                queue!(self.inner, Print(cell.symbol()))?;
             }
 
             if active_link.is_some() {
-                queue!(self.writer, CloseHyperlink)?;
+                queue!(self.inner, CloseHyperlink)?;
             }
 
             queue!(
-                self.writer,
+                self.inner,
                 SetForegroundColor(CrosstermColor::Reset),
                 SetBackgroundColor(CrosstermColor::Reset),
                 SetUnderlineColor(CrosstermColor::Reset),
@@ -346,22 +321,19 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
-        execute!(self.writer, Hide)
+        self.inner.hide_cursor()
     }
 
     fn show_cursor(&mut self) -> io::Result<()> {
-        execute!(self.writer, Show)
+        self.inner.show_cursor()
     }
 
     fn get_cursor_position(&mut self) -> io::Result<Position> {
-        crossterm::cursor::position()
-            .map(|(x, y)| Position { x, y })
-            .map_err(io::Error::other)
+        self.inner.get_cursor_position()
     }
 
     fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
-        let Position { x, y } = position.into();
-        execute!(self.writer, MoveTo(x, y))
+        self.inner.set_cursor_position(position)
     }
 
     fn clear(&mut self) -> io::Result<()> {
@@ -369,80 +341,55 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
     }
 
     fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-        self.links
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .prev
-            .clear();
-        execute!(
-            self.writer,
-            CloseHyperlink,
-            Clear(match clear_type {
-                ClearType::All => crossterm::terminal::ClearType::All,
-                ClearType::AfterCursor => crossterm::terminal::ClearType::FromCursorDown,
-                ClearType::BeforeCursor => crossterm::terminal::ClearType::FromCursorUp,
-                ClearType::CurrentLine => crossterm::terminal::ClearType::CurrentLine,
-                ClearType::UntilNewLine => crossterm::terminal::ClearType::UntilNewLine,
-            })
-        )
+        self.links.lock().prev.clear();
+        execute!(&mut self.inner, CloseHyperlink)?;
+        self.inner.clear_region(clear_type)
     }
 
     fn append_lines(&mut self, n: u16) -> io::Result<()> {
-        for _ in 0..n {
-            queue!(self.writer, Print("\n"))?;
-        }
-        self.writer.flush()
+        self.inner.append_lines(n)
     }
 
     fn size(&self) -> io::Result<Size> {
+        #[cfg(test)]
         if let Some(size) = self.fixed_size {
             return Ok(size);
         }
-        let (width, height) = terminal::size()?;
-        Ok(Size { width, height })
+        self.inner.size()
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
+        #[cfg(test)]
         if let Some(size) = self.fixed_size {
             return Ok(WindowSize {
                 columns_rows: size,
                 pixels: Size::ZERO,
             });
         }
-        let crossterm::terminal::WindowSize {
-            columns,
-            rows,
-            width,
-            height,
-        } = terminal::window_size()?;
-        Ok(WindowSize {
-            columns_rows: Size {
-                width: columns,
-                height: rows,
-            },
-            pixels: Size { width, height },
-        })
+        self.inner.window_size()
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
+        Backend::flush(&mut self.inner)
+    }
+}
+
+fn links_equal(a: Option<&Arc<ResolvedLink>>, b: Option<&Arc<ResolvedLink>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        _ => false,
     }
 }
 
 fn write_hyperlink_transition<'a, W: Write>(
     writer: &mut W,
-    current: Option<&'a ResolvedLink>,
-    desired: Option<&'a ResolvedLink>,
-) -> io::Result<Option<&'a ResolvedLink>> {
+    current: Option<&'a Arc<ResolvedLink>>,
+    desired: Option<&'a Arc<ResolvedLink>>,
+) -> io::Result<Option<&'a Arc<ResolvedLink>>> {
+    let desired = desired.filter(|l| l.uri.chars().any(|c| !c.is_control()));
     match desired {
         Some(link) => {
-            if !link.uri().chars().any(|c| !c.is_control()) {
-                if current.is_some() {
-                    queue!(writer, CloseHyperlink)?;
-                }
-                return Ok(None);
-            }
             write_open_hyperlink(writer, link)?;
             Ok(Some(link))
         }
@@ -456,19 +403,14 @@ fn write_hyperlink_transition<'a, W: Write>(
 }
 
 fn write_open_hyperlink<W: Write>(writer: &mut W, link: &ResolvedLink) -> io::Result<()> {
+    let is_id_char = |c: char| !c.is_control() && c != ';' && c != ':';
     writer.write_all(b"\x1b]8;")?;
-    if link
-        .id()
-        .chars()
-        .any(|c| !c.is_control() && c != ';' && c != ':')
-    {
+    if link.id.chars().any(is_id_char) {
         writer.write_all(b"id=")?;
-        write_sanitized(writer, link.id(), |c| {
-            !c.is_control() && c != ';' && c != ':'
-        })?;
+        write_sanitized(writer, &link.id, is_id_char)?;
     }
     writer.write_all(b";")?;
-    write_sanitized(writer, link.uri(), |c| !c.is_control())?;
+    write_sanitized(writer, &link.uri, |c| !c.is_control())?;
     writer.write_all(b"\x1b\\")
 }
 
@@ -487,30 +429,6 @@ fn write_sanitized<W: Write>(
         }
     }
     Ok(())
-}
-
-fn to_crossterm_color(color: Color) -> CrosstermColor {
-    match color {
-        Color::Reset => CrosstermColor::Reset,
-        Color::Black => CrosstermColor::Black,
-        Color::Red => CrosstermColor::DarkRed,
-        Color::Green => CrosstermColor::DarkGreen,
-        Color::Yellow => CrosstermColor::DarkYellow,
-        Color::Blue => CrosstermColor::DarkBlue,
-        Color::Magenta => CrosstermColor::DarkMagenta,
-        Color::Cyan => CrosstermColor::DarkCyan,
-        Color::Gray => CrosstermColor::Grey,
-        Color::DarkGray => CrosstermColor::DarkGrey,
-        Color::LightRed => CrosstermColor::Red,
-        Color::LightGreen => CrosstermColor::Green,
-        Color::LightBlue => CrosstermColor::Blue,
-        Color::LightYellow => CrosstermColor::Yellow,
-        Color::LightMagenta => CrosstermColor::Magenta,
-        Color::LightCyan => CrosstermColor::Cyan,
-        Color::White => CrosstermColor::White,
-        Color::Indexed(i) => CrosstermColor::AnsiValue(i),
-        Color::Rgb(r, g, b) => CrosstermColor::Rgb { r, g, b },
-    }
 }
 
 fn queue_modifier_diff<W: Write>(writer: &mut W, from: Modifier, to: Modifier) -> io::Result<()> {
@@ -580,7 +498,6 @@ fn queue_modifier_diff<W: Write>(writer: &mut W, from: Modifier, to: Modifier) -
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
     use std::time::Duration;
     use std::time::SystemTime;
 
@@ -594,11 +511,37 @@ mod tests {
     use crate::client::view::View;
     use crate::client::view::areas;
     use crate::detect::AgentState;
+    use crate::non_zero;
     use crate::protocol::PaneInfo;
     use crate::protocol::PaneState;
 
-    fn nz(n: u16) -> NonZeroU16 {
-        NonZeroU16::new(n).unwrap()
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl SharedBuf {
+        fn take(&self) -> Vec<u8> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_terminal(
+        width: u16,
+        height: u16,
+    ) -> (Terminal<HyperlinkBackend<SharedBuf>>, LinkBuffer, SharedBuf) {
+        let out = SharedBuf::default();
+        let backend = HyperlinkBackend::with_size(out.clone(), width, height);
+        let links = backend.link_buffer();
+        (Terminal::new(backend).unwrap(), links, out)
     }
 
     fn make_pane(id: PaneId, state: PaneState) -> PaneInfo {
@@ -623,7 +566,7 @@ mod tests {
     }
 
     fn draw_view(
-        terminal: &mut Terminal<HyperlinkBackend<Vec<u8>>>,
+        terminal: &mut Terminal<HyperlinkBackend<SharedBuf>>,
         links: &LinkBuffer,
         view: &View,
         now: SystemTime,
@@ -651,7 +594,8 @@ mod tests {
         let mut view = View::new(sidebar);
         view.set_panes(vec![make_pane(1, PaneState::Active)], vec![]);
         view.screen_pane = Some(1);
-        view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
 
         let uri = "https://github.com/jfaro/aterm/pull/42";
         // Wrap a 30-char link across two rows inside the 24-column pane.
@@ -659,20 +603,14 @@ mod tests {
         view.screen
             .process(format!("\x1b]8;id=wrap7;{uri}\x1b\\{label}\x1b]8;;\x1b\\").as_bytes());
 
-        let backend = HyperlinkBackend::with_size(Vec::new(), width, height);
-        let links = backend.link_buffer();
-        let mut terminal = Terminal::new(backend).unwrap();
+        let (mut terminal, links, out) = test_terminal(width, height);
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
 
-        let emitted = terminal.backend().writer().clone();
-        let mut outer = vt100::Parser::new(nz(height), nz(width), 0);
-        outer.process(&emitted);
+        let mut outer = vt100::Parser::new(non_zero(height), non_zero(width), 0);
+        outer.process(&out.take());
 
         assert_eq!(outer.screen().active_hyperlink(), None);
-        let expected = vt100::Hyperlink {
-            id: "p1-wrap7".into(),
-            uri: uri.into(),
-        };
+        let expected = vt100::Hyperlink::new("p1-wrap7", uri);
 
         // Sidebar columns on both rows must have zero hyperlink bleed.
         for row in 0..height {
@@ -719,53 +657,46 @@ mod tests {
         view.set_panes(vec![make_pane(1, PaneState::Active)], vec![]);
         view.screen_pane = Some(1);
         let layout = areas(Rect::new(0, 0, width, height), &view.sidebar);
-        view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
 
-        let backend = HyperlinkBackend::with_size(Vec::new(), width, height);
-        let links = backend.link_buffer();
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut outer = vt100::Parser::new(nz(height), nz(width), 0);
+        let (mut terminal, links, out) = test_terminal(width, height);
+        let mut outer = vt100::Parser::new(non_zero(height), non_zero(width), 0);
 
         // Frame 1: "click me" (including space) linked to URL A.
         view.screen
             .process(b"\x1b]8;id=a;https://a.example\x1b\\click me\x1b]8;;\x1b\\");
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
-        let frame1_len = terminal.backend().writer().len();
-        outer.process(terminal.backend().writer());
+        outer.process(&out.take());
         for col in 0..8 {
             assert_eq!(
                 outer.screen().hyperlink(0, col),
-                Some(&vt100::Hyperlink {
-                    id: "p1-a".into(),
-                    uri: "https://a.example".into(),
-                }),
+                Some(&vt100::Hyperlink::new("p1-a", "https://a.example")),
                 "frame 1 mismatch at col {col}"
             );
         }
 
         // Frame 2: exact same text and colors, different URL B.
-        view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
         view.screen
             .process(b"\x1b]8;id=b;https://b.example\x1b\\click me\x1b]8;;\x1b\\");
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
-        outer.process(&terminal.backend().writer()[frame1_len..]);
-        let frame2_len = terminal.backend().writer().len();
+        outer.process(&out.take());
         for col in 0..8 {
             assert_eq!(
                 outer.screen().hyperlink(0, col),
-                Some(&vt100::Hyperlink {
-                    id: "p1-b".into(),
-                    uri: "https://b.example".into(),
-                }),
+                Some(&vt100::Hyperlink::new("p1-b", "https://b.example")),
                 "frame 2 mismatch at col {col}"
             );
         }
 
         // Frame 3: exact same text and colors, hyperlink removed.
-        view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
         view.screen.process(b"click me");
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
-        outer.process(&terminal.backend().writer()[frame2_len..]);
+        outer.process(&out.take());
         for col in 0..8 {
             assert_eq!(
                 outer.screen().hyperlink(0, col),
@@ -823,17 +754,16 @@ mod tests {
         view.set_panes(vec![make_pane(1, PaneState::Active)], vec![]);
         view.screen_pane = Some(1);
         let layout = areas(Rect::new(0, 0, width, height), &view.sidebar);
-        view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
         view.screen
             .process("a\x1b]8;id=cjk;https://cjk.example\x1b\\构\x1b]8;;\x1b\\z".as_bytes());
 
-        let backend = HyperlinkBackend::with_size(Vec::new(), width, height);
-        let links = backend.link_buffer();
-        let mut terminal = Terminal::new(backend).unwrap();
+        let (mut terminal, links, out) = test_terminal(width, height);
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
 
-        let mut outer = vt100::Parser::new(nz(height), nz(width), 0);
-        outer.process(terminal.backend().writer());
+        let mut outer = vt100::Parser::new(non_zero(height), non_zero(width), 0);
+        outer.process(&out.take());
 
         assert_eq!(outer.screen().cell(0, 0).unwrap().contents(), "a");
         assert_eq!(outer.screen().cell(0, 1).unwrap().contents(), "构");
@@ -843,20 +773,17 @@ mod tests {
         assert_eq!(outer.screen().hyperlink(0, 0), None);
         assert_eq!(
             outer.screen().hyperlink(0, 1),
-            Some(&vt100::Hyperlink {
-                id: "p1-cjk".into(),
-                uri: "https://cjk.example".into(),
-            })
+            Some(&vt100::Hyperlink::new("p1-cjk", "https://cjk.example"))
         );
         assert_eq!(outer.screen().hyperlink(0, 3), None);
         assert_eq!(outer.screen().active_hyperlink(), None);
 
         // Replacing the linked wide char (default style) with a narrow char clears both columns.
-        let frame1_len = terminal.backend().writer().len();
-        view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
         view.screen.process(b"ab z");
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
-        outer.process(&terminal.backend().writer()[frame1_len..]);
+        outer.process(&out.take());
         for col in 0..4 {
             assert_eq!(
                 outer.screen().hyperlink(0, col),
@@ -872,12 +799,10 @@ mod tests {
     fn clear_resets_previous_links_for_linked_spaces() {
         let width = 12;
         let height = 2;
-        let backend = HyperlinkBackend::with_size(Vec::new(), width, height);
-        let links = backend.link_buffer();
-        let mut terminal = Terminal::new(backend).unwrap();
+        let (mut terminal, links, out) = test_terminal(width, height);
         let link = Arc::new(ResolvedLink::new("p1-sp", "https://space.example"));
 
-        let draw_space_link = |terminal: &mut Terminal<HyperlinkBackend<Vec<u8>>>| {
+        let draw_space_link = |terminal: &mut Terminal<HyperlinkBackend<SharedBuf>>| {
             terminal
                 .draw(|frame| {
                     links.render_frame(frame, |frame, grid| {
@@ -888,10 +813,9 @@ mod tests {
                 .unwrap();
         };
 
-        let mut outer = vt100::Parser::new(nz(height), nz(width), 0);
+        let mut outer = vt100::Parser::new(non_zero(height), non_zero(width), 0);
         draw_space_link(&mut terminal);
-        let after_first = terminal.backend().writer().len();
-        outer.process(terminal.backend().writer());
+        outer.process(&out.take());
         assert_eq!(
             outer.screen().hyperlink(0, 0).map(vt100::Hyperlink::uri),
             Some("https://space.example")
@@ -900,7 +824,7 @@ mod tests {
         // Simulate a fullscreen resize clear (calls clear_region(All) and resets back buffer).
         terminal.resize(Rect::new(0, 0, width, height)).unwrap();
         draw_space_link(&mut terminal);
-        outer.process(&terminal.backend().writer()[after_first..]);
+        outer.process(&out.take());
         assert_eq!(
             outer.screen().hyperlink(0, 0).map(vt100::Hyperlink::uri),
             Some("https://space.example")
@@ -918,7 +842,8 @@ mod tests {
         let layout = areas(Rect::new(0, 0, width, height), &sidebar);
 
         let fill_linked_pane = |view: &mut View| {
-            view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+            view.screen =
+                vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
             let line = "X".repeat(usize::from(layout.pane.width));
             let mut seq = String::from("\x1b]8;id=bg;https://bg.example\x1b\\");
             for r in 0..layout.pane.height {
@@ -929,12 +854,10 @@ mod tests {
         };
 
         let render_to_outer = |view: &View| -> vt100::Parser {
-            let backend = HyperlinkBackend::with_size(Vec::new(), width, height);
-            let links = backend.link_buffer();
-            let mut terminal = Terminal::new(backend).unwrap();
+            let (mut terminal, links, out) = test_terminal(width, height);
             draw_view(&mut terminal, &links, view, now);
-            let mut outer = vt100::Parser::new(nz(height), nz(width), 0);
-            outer.process(terminal.backend().writer());
+            let mut outer = vt100::Parser::new(non_zero(height), non_zero(width), 0);
+            outer.process(&out.take());
             assert_eq!(outer.screen().active_hyperlink(), None);
             outer
         };
@@ -1027,19 +950,17 @@ mod tests {
             ],
             vec![],
         );
-        view.screen = vt100::Parser::new(nz(layout.pane.height), nz(layout.pane.width), 0);
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
         view.screen
             .process(b"\x1b]8;id=same;https://example.com\x1b\\link\x1b]8;;\x1b\\");
         view.screen_pane = Some(1);
 
-        let backend = HyperlinkBackend::with_size(Vec::new(), width, height);
-        let links = backend.link_buffer();
-        let mut terminal = Terminal::new(backend).unwrap();
-        let mut outer = vt100::Parser::new(nz(height), nz(width), 0);
+        let (mut terminal, links, out) = test_terminal(width, height);
+        let mut outer = vt100::Parser::new(non_zero(height), non_zero(width), 0);
 
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
-        let frame1_len = terminal.backend().writer().len();
-        outer.process(terminal.backend().writer());
+        outer.process(&out.take());
         assert_eq!(
             outer.screen().hyperlink(0, 0).map(vt100::Hyperlink::id),
             Some("p1-same")
@@ -1049,20 +970,18 @@ mod tests {
         view.focused = Some(2);
         view.screen_pane = Some(2);
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
-        outer.process(&terminal.backend().writer()[frame1_len..]);
+        outer.process(&out.take());
         assert_eq!(
             outer.screen().hyperlink(0, 0).map(vt100::Hyperlink::id),
             Some("p2-same")
         );
     }
 
-    /// Verifies defense-in-depth sanitization strips control bytes and parameter separators
-    /// before writing OSC 8 to the outer terminal.
+    /// Verifies that defense-in-depth sanitization strips control bytes and parameter
+    /// separators before writing OSC 8 to the outer terminal.
     #[test]
     fn backend_sanitizes_control_bytes_at_write_boundary() {
-        let backend = HyperlinkBackend::with_size(Vec::new(), 10, 2);
-        let links = backend.link_buffer();
-        let mut terminal = Terminal::new(backend).unwrap();
+        let (mut terminal, links, out) = test_terminal(10, 2);
 
         let dirty = Arc::new(ResolvedLink::new(
             "p1-\x1b[31m;bad:\x07id\n",
@@ -1081,7 +1000,7 @@ mod tests {
             })
             .unwrap();
 
-        let emitted = String::from_utf8(terminal.backend().writer().clone()).unwrap();
+        let emitted = String::from_utf8(out.take()).unwrap();
         assert!(
             emitted.contains("\x1b]8;id=p1-[31mbadid;https://example.com/]0;pwnpathok;q=1\x1b\\"),
             "unexpected OSC 8 emission: {emitted:?}"
@@ -1089,21 +1008,21 @@ mod tests {
         assert!(!emitted.contains('\x07'));
         assert!(!emitted.contains('\n'));
 
-        let mut outer = vt100::Parser::new(nz(2), nz(10), 0);
+        let mut outer = vt100::Parser::new(non_zero(2), non_zero(10), 0);
         outer.process(emitted.as_bytes());
         assert_eq!(
             outer.screen().hyperlink(0, 0),
-            Some(&vt100::Hyperlink {
-                id: "p1-[31mbadid".into(),
-                uri: "https://example.com/]0;pwnpathok;q=1".into(),
-            })
+            Some(&vt100::Hyperlink::new(
+                "p1-[31mbadid",
+                "https://example.com/]0;pwnpathok;q=1",
+            ))
         );
         assert_eq!(outer.screen().hyperlink(0, 1), None);
         assert_eq!(outer.screen().active_hyperlink(), None);
     }
 
-    /// Verifies end-to-end OpenCode/OpenTUI wrapped OSC 8 output (with `paddingLeft=3`,
-    /// explicit CUP, shared `id=65598`, and concealed Markdown `[label](url)`) through
+    /// Verifies that OpenCode/OpenTUI wrapped OSC 8 output (with `paddingLeft=3`,
+    /// explicit CUP, shared `id=65598`, and concealed Markdown `[label](url)`) survives
     /// server `vt100` -> `state_formatted()` -> client `vt100` -> `render::render` (with
     /// left sidebar visible) -> `HyperlinkBackend` -> outer `vt100` simulating iTerm2.
     #[test]
@@ -1124,7 +1043,7 @@ mod tests {
         let pad = 3_u16; // paddingLeft=3 (1-indexed col 4)
 
         // 1. Server-side vt100 receives OpenCode/OpenTUI explicit CUP + shared id=65598.
-        let mut server = vt100::Parser::new(nz(pane_h), nz(pane_w), 0);
+        let mut server = vt100::Parser::new(non_zero(pane_h), non_zero(pane_w), 0);
         let opencode_bytes = format!(
             "\x1b[1;{}H\x1b]8;id=65598;{full_uri}\x1b\\{row1_seg}\x1b]8;;\x1b\\\
              \x1b[2;{}H\x1b]8;id=65598;{full_uri}\x1b\\{row2_seg}\x1b]8;;\x1b\\\
@@ -1142,24 +1061,19 @@ mod tests {
         let mut view = View::new(sidebar);
         view.set_panes(vec![make_pane(7, PaneState::Active)], vec![]);
         view.screen_pane = Some(7);
-        view.screen = vt100::Parser::new(nz(pane_h), nz(pane_w), 0);
+        view.screen = vt100::Parser::new(non_zero(pane_h), non_zero(pane_w), 0);
         view.screen.process(ansi.as_bytes());
 
         // 4. Client renders full UI (with left sidebar visible) through HyperlinkBackend.
-        let backend = HyperlinkBackend::with_size(Vec::new(), total_w, total_h);
-        let links = backend.link_buffer();
-        let mut terminal = Terminal::new(backend).unwrap();
+        let (mut terminal, links, out) = test_terminal(total_w, total_h);
         draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
 
         // 5. Outer terminal (simulated iTerm2) parses emitted bytes.
-        let mut outer = vt100::Parser::new(nz(total_h), nz(total_w), 0);
-        outer.process(terminal.backend().writer());
+        let mut outer = vt100::Parser::new(non_zero(total_h), non_zero(total_w), 0);
+        outer.process(&out.take());
 
         assert_eq!(outer.screen().active_hyperlink(), None);
-        let expected = vt100::Hyperlink {
-            id: "p7-65598".into(),
-            uri: full_uri.into(),
-        };
+        let expected = vt100::Hyperlink::new("p7-65598", full_uri);
 
         // Zero bleed into left sidebar or left padding columns.
         for row in 0..total_h {

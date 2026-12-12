@@ -116,8 +116,6 @@ static HELP: LazyLock<HelpContent> = LazyLock::new(|| {
 /// Draws `view` as of `now`, which dates the sidebar's status durations.
 pub fn render(frame: &mut Frame, view: &View, now: SystemTime, links: &mut LinkGrid) {
     let area = frame.area();
-    links.resize_clear(area.right(), area.bottom());
-
     let Areas {
         sidebar,
         pane,
@@ -127,13 +125,11 @@ pub fn render(frame: &mut Frame, view: &View, now: SystemTime, links: &mut LinkG
     // Render the sidebar.
     if !sidebar.is_empty() {
         render_sidebar(frame, sidebar, view, unix_millis(now));
-        links.clear_rect(sidebar);
     }
 
     // Render the pane and status areas.
     render_pane(frame, pane, view, links);
     render_status(frame, status, view);
-    links.clear_rect(status);
 
     // Render sidebar junction.
     if !sidebar.is_empty() && view.sidebar.position == SidebarPosition::Left {
@@ -141,7 +137,6 @@ pub fn render(frame: &mut Frame, view: &View, now: SystemTime, links: &mut LinkG
         if let Some(cell) = frame.buffer_mut().cell_mut(junction) {
             cell.set_symbol("┴");
         }
-        links.set(junction.x, junction.y, None);
     }
 
     // Render active toast.
@@ -161,7 +156,7 @@ pub fn render(frame: &mut Frame, view: &View, now: SystemTime, links: &mut LinkG
     // backdrop hides the screen entirely rather than competing with it.
     if let Mode::Confirm { name, .. } = &view.mode {
         render_backdrop(frame, area, links);
-        render_confirm(frame, area, name, links);
+        render_confirm(frame, area, name);
     }
 }
 
@@ -277,7 +272,7 @@ fn render_help(frame: &mut Frame, area: Rect, links: &mut LinkGrid) {
 
 /// Draws a yes/no popup centered on `area`, asking to delete the now-empty
 /// folder `name`.
-fn render_confirm(frame: &mut Frame, area: Rect, name: &str, links: &mut LinkGrid) {
+fn render_confirm(frame: &mut Frame, area: Rect, name: &str) {
     let bg = SELECTED_BG;
     let question = format!("Delete folder \"{name}\"?");
     let answer_style = Style::new().bg(bg);
@@ -306,7 +301,6 @@ fn render_confirm(frame: &mut Frame, area: Rect, name: &str, links: &mut LinkGri
         .style(Style::new().bg(bg))
         .title(" confirm ".bold());
     let message = Paragraph::new(lines).centered().block(block);
-    links.clear_rect(popup);
     frame.render_widget(Clear, popup);
     frame.render_widget(message, popup);
 }
@@ -487,7 +481,6 @@ fn format_elapsed(elapsed: Duration) -> String {
 
 fn render_pane(frame: &mut Frame, area: Rect, view: &View, links: &mut LinkGrid) {
     if view.focused.is_none() {
-        links.clear_rect(area);
         let hint =
             Paragraph::new("no panes — press ctrl-b c for a shell, ctrl-b a to run a command")
                 .fg(MUTED)
@@ -505,7 +498,6 @@ fn render_pane(frame: &mut Frame, area: Rect, view: &View, links: &mut LinkGrid)
         .focused_pane()
         .filter(|pane| pane.state == PaneState::Archived)
     {
-        links.clear_rect(area);
         render_archived_pane(frame, area, pane);
         return;
     }
@@ -538,7 +530,6 @@ fn render_screen(
     links: &mut LinkGrid,
 ) {
     frame.render_widget(Clear, area);
-    links.clear_rect(area);
     let buffer = frame.buffer_mut();
     let mut resolved_cache: HashMap<u16, Arc<ResolvedLink>> = HashMap::new();
     for row in 0..area.height {
@@ -575,35 +566,25 @@ fn render_screen(
             buf_cell.set_style(Style::reset().fg(fg).bg(bg).add_modifier(modifier));
 
             let link_id = screen_cell.hyperlink_id();
-            if link_id != 0
-                && let Some(link) =
-                    resolve_cached_link(&mut resolved_cache, screen, pane_id, link_id)
-            {
-                links.set(x, y, Some(Arc::clone(&link)));
-                // Outer terminals stamp the wide glyph's hyperlink onto its trailing column.
-                if screen_cell.is_wide() && col + 1 < area.width {
-                    links.set(x + 1, y, Some(link));
+            if link_id != 0 {
+                let link = resolved_cache.get(&link_id).cloned().or_else(|| {
+                    let link = Arc::new(ResolvedLink::for_pane(
+                        pane_id,
+                        screen.hyperlink_by_id(link_id)?,
+                    ));
+                    resolved_cache.insert(link_id, Arc::clone(&link));
+                    Some(link)
+                });
+                if let Some(link) = link {
+                    // Outer terminals stamp the wide glyph's hyperlink onto its trailing column.
+                    if screen_cell.is_wide() && col + 1 < area.width {
+                        links.set(x + 1, y, Some(Arc::clone(&link)));
+                    }
+                    links.set(x, y, Some(link));
                 }
             }
         }
     }
-}
-
-fn resolve_cached_link(
-    cache: &mut HashMap<u16, Arc<ResolvedLink>>,
-    screen: &vt100::Screen,
-    pane_id: PaneId,
-    link_id: u16,
-) -> Option<Arc<ResolvedLink>> {
-    if let Some(link) = cache.get(&link_id) {
-        return Some(Arc::clone(link));
-    }
-    let link = Arc::new(ResolvedLink::for_pane(
-        pane_id,
-        screen.hyperlink_by_id(link_id)?,
-    ));
-    cache.insert(link_id, Arc::clone(&link));
-    Some(link)
 }
 
 fn map_vt_color(color: vt100::Color) -> Color {
