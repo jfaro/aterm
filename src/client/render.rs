@@ -528,7 +528,7 @@ fn render_archived_pane(frame: &mut Frame, area: Rect, pane: &PaneInfo) {
     let subtitle = "TUI closed · all resources released";
     let cmd_raw = format!(" $ {resume_cmd} ");
 
-    let (meta_label, meta_value) = if let Some(agent) = &pane.agent {
+    let (meta_label, meta_value) = if !is_shell && let Some(agent) = &pane.agent {
         ("agent  ", agent.as_str())
     } else if is_shell {
         ("type   ", "shell")
@@ -586,8 +586,8 @@ fn render_archived_pane(frame: &mut Frame, area: Rect, pane: &PaneInfo) {
     let cmd_strip = fit_single_line(&cmd_raw, content_w);
     let rule = "─".repeat(content_w);
 
-    let mut lines = Vec::with_capacity(12);
-    let roomy = area.height >= 14;
+    let mut lines = Vec::with_capacity(13);
+    let roomy = area.height >= 15;
     if roomy {
         lines.push(Line::default());
     }
@@ -622,7 +622,6 @@ fn render_archived_pane(frame: &mut Frame, area: Rect, pane: &PaneInfo) {
         .border_style(Style::new().fg(MUTED))
         .title(Line::from(Span::styled(" ■ ARCHIVED ", Style::new().cyan().bold())).centered());
     let inner = block.inner(card).inner(Margin::new(h_pad, 0));
-    frame.render_widget(Clear, card);
     frame.render_widget(block, card);
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -1141,6 +1140,23 @@ mod tests {
         assert!(
             !screen.contains("s shell"),
             "plain shell must omit s shell action:\n{screen}"
+        );
+
+        // Shell-launched non-resumable agent (e.g. codex) also shows type shell.
+        let mut codex = make_pane(2, Some("codex"), AgentState::Unknown, PaneState::Archived);
+        codex.name = "codex".into();
+        codex.command = "shell".into();
+        codex.cwd = "/tmp".into();
+        codex.resume_command = Some("zsh".into());
+        view.set_panes(vec![codex], vec![]);
+        terminal
+            .draw(|frame| render_pane(frame, frame.area(), &view))
+            .unwrap();
+        let screen = buffer_rows(terminal.backend()).join("\n");
+        assert!(screen.contains("type   shell"), "{screen}");
+        assert!(
+            !screen.contains("agent  codex"),
+            "non-resumable shell agent must not show agent metadata:\n{screen}"
         );
     }
 

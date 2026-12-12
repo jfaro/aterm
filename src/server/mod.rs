@@ -42,11 +42,14 @@ use crate::agent::SessionId;
 use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::detect::Detectors;
+use crate::detect::Manifest;
 use crate::detect::Snapshot;
 use crate::detect::process;
 use crate::keys;
 use crate::opencode;
 use crate::paths;
+use crate::protocol::ClientId;
+use crate::protocol::ClientInfo;
 use crate::protocol::Event;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
@@ -57,6 +60,7 @@ use crate::protocol::Response;
 use crate::protocol::ServerMessage;
 use crate::protocol::events;
 use crate::protocol::methods;
+use crate::protocol::params::ClientFocusParams;
 use crate::protocol::params::CreatePaneParams;
 use crate::protocol::params::FolderNameParams;
 use crate::protocol::params::FolderParams;
@@ -187,6 +191,24 @@ struct Server {
 struct Inner {
     state: AppState,
     runtimes: HashMap<PaneId, PaneRuntime>,
+    clients: HashMap<ClientId, ClientInfo>,
+    next_client_id: ClientId,
+}
+
+struct ClientRegistration {
+    server: Arc<Server>,
+    id: ClientId,
+}
+
+impl Drop for ClientRegistration {
+    fn drop(&mut self) {
+        let mut inner = self
+            .server
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.clients.remove(&self.id);
+    }
 }
 
 impl Inner {
@@ -209,10 +231,24 @@ struct RuntimeProbe {
     live_cwd: Option<String>,
 }
 
-struct RuntimeObservation {
-    agent: Option<String>,
+impl RuntimeProbe {
+    fn capture(id: PaneId, runtime: &PaneRuntime, known_session: Option<SessionId>) -> Self {
+        Self {
+            id,
+            terminal: Arc::clone(&runtime.terminal),
+            pgid: runtime.foreground_pgid(),
+            known_session,
+            live_cwd: runtime
+                .pid()
+                .and_then(pane::live_cwd)
+                .map(|cwd| cwd.display().to_string()),
+        }
+    }
+}
+
+struct RuntimeObservation<'a> {
+    manifest: Option<&'a Manifest>,
     obs: LiveObservation,
-    detection: Detection,
     title: String,
     has_live_session: bool,
 }
@@ -228,6 +264,35 @@ impl Server {
             shutdown: Notify::new(),
             stopping: AtomicBool::new(false),
         }
+    }
+
+    fn register_client(self: &Arc<Self>) -> ClientRegistration {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_client_id += 1;
+        let id = inner.next_client_id;
+        ClientRegistration {
+            server: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn set_client_focus(&self, id: ClientId, params: ClientFocusParams) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.clients.insert(
+            id,
+            ClientInfo {
+                id,
+                tty: params.tty,
+                pane: params.pane,
+            },
+        );
+    }
+
+    fn list_clients(&self) -> Vec<ClientInfo> {
+        let inner = self.inner.lock().unwrap();
+        let mut clients: Vec<ClientInfo> = inner.clients.values().cloned().collect();
+        clients.sort_by_key(|client| client.id);
+        clients
     }
 
     fn emit(&self, event: &str, data: Value) {
@@ -308,24 +373,24 @@ impl Server {
         inner.state.remove(id).ok_or_else(|| no_such_pane(id))?;
         let runtime = inner.runtimes.remove(&id);
         drop(inner);
-        drop(runtime);
+        self.save_session();
         self.emit(events::PANE_CLOSED, json!({ "pane": id }));
+        drop(runtime);
         Ok(())
     }
 
     fn resize_pane(&self, params: ResizeParams) -> Result<PaneInfo> {
         let (rows, cols) = (params.rows.max(2), params.cols.max(10));
         let mut inner = self.inner.lock().unwrap();
-        if inner.state.get(params.pane).is_none() {
-            return Err(no_such_pane(params.pane));
-        }
-        if let Some(runtime) = inner.runtimes.get(&params.pane) {
-            runtime.resize(rows, cols)?;
-        }
-        let info = inner
-            .state
+        let Inner {
+            state, runtimes, ..
+        } = &mut *inner;
+        let info = state
             .get_mut(params.pane)
             .ok_or_else(|| no_such_pane(params.pane))?;
+        if let Some(runtime) = runtimes.get(&params.pane) {
+            runtime.resize(rows, cols)?;
+        }
         info.rows = rows;
         info.cols = cols;
         let info = info.clone();
@@ -382,23 +447,17 @@ impl Server {
             if pane.state == PaneState::Archived {
                 return Ok(pane.clone());
             }
-            inner.runtimes.get(&id).map(|runtime| RuntimeProbe {
-                id,
-                terminal: Arc::clone(&runtime.terminal),
-                pgid: runtime.foreground_pgid(),
-                known_session: pane.agent_session.clone(),
-                live_cwd: runtime
-                    .pid()
-                    .and_then(pane::live_cwd)
-                    .map(|cwd| cwd.display().to_string()),
-            })
+            inner
+                .runtimes
+                .get(&id)
+                .map(|runtime| RuntimeProbe::capture(id, runtime, pane.agent_session.clone()))
         };
 
         // Run one final forced observation outside the lock so latest cwd,
         // agent session, launch args, and title are captured before killing.
         let final_obs = probe.map(|probe| {
             let groups = process::process_groups();
-            let observed = self.observe_runtime(&probe, &groups, true, false);
+            let observed = self.observe_runtime(&probe, &groups, true);
             (probe, observed)
         });
 
@@ -414,7 +473,8 @@ impl Server {
                     .get(&id)
                     .is_some_and(|rt| Arc::ptr_eq(&rt.terminal, &probe.terminal))
             {
-                if let Some(owner) = observed.agent {
+                if let Some(manifest) = observed.manifest {
+                    let owner = manifest.id.clone();
                     if let Some(pane) = inner.state.get_mut(id) {
                         pane.agent = Some(owner.clone());
                     }
@@ -515,6 +575,25 @@ impl Server {
         Ok(moved)
     }
 
+    fn focus_pane(&self, id: PaneId) -> Result<()> {
+        let expanded = {
+            let mut inner = self.inner.lock().unwrap();
+            let folder = inner.state.get(id).ok_or_else(|| no_such_pane(id))?.folder;
+            match folder.filter(|&fid| inner.state.folder(fid).is_some_and(|f| f.collapsed)) {
+                Some(fid) => inner.state.set_folder_collapsed(fid, false).ok(),
+                None => None,
+            }
+        };
+        if let Some(info) = expanded {
+            self.emit(
+                events::FOLDER_UPDATED,
+                json!({ "folder": info.id, "info": info }),
+            );
+        }
+        self.emit(events::PANE_FOCUSED, json!({ "pane": id }));
+        Ok(())
+    }
+
     fn move_folder(&self, params: MoveFolderParams) -> Result<Value> {
         let index = self
             .inner
@@ -599,37 +678,32 @@ impl Server {
 
     /// Removes panes whose process has exited.
     fn reap_exited(&self) {
-        let (exited, runtimes): (Vec<(PaneId, u32)>, Vec<PaneRuntime>) = {
+        let exited: Vec<(PaneId, u32)> = {
             let mut inner = self.inner.lock().unwrap();
             let exited: Vec<_> = inner
                 .runtimes
                 .iter_mut()
                 .filter_map(|(id, runtime)| runtime.try_exit_code().map(|code| (*id, code)))
                 .collect();
-            let mut runtimes = Vec::with_capacity(exited.len());
             for (id, _) in &exited {
                 inner.state.remove(*id);
-                if let Some(runtime) = inner.runtimes.remove(id) {
-                    runtimes.push(runtime);
-                }
+                inner.runtimes.remove(id);
             }
-            (exited, runtimes)
+            exited
         };
-        drop(runtimes);
         for (id, code) in exited {
             self.emit(events::PANE_EXITED, json!({ "pane": id, "code": code }));
         }
     }
 
     /// Observes one runtime's foreground process group, resumable agent
-    /// metadata, window title, and optionally its current detection status.
-    fn observe_runtime(
-        &self,
+    /// metadata, and window title.
+    fn observe_runtime<'a>(
+        &'a self,
         probe: &RuntimeProbe,
         groups: &HashMap<i32, process::ProcessGroup>,
         lookup_session: bool,
-        detect_status: bool,
-    ) -> RuntimeObservation {
+    ) -> RuntimeObservation<'a> {
         let group = probe.pgid.and_then(|pgid| groups.get(&pgid));
         let manifest = group.and_then(|group| {
             self.detectors
@@ -645,38 +719,10 @@ impl Server {
             None => false,
         };
         let obs = obs.unwrap_or_default();
-        let detection = if detect_status {
-            match manifest {
-                Some(manifest) => match obs.status {
-                    Some(state) => Detection {
-                        state,
-                        rule: (state != AgentState::Idle).then(|| "plugin".into()),
-                    },
-                    None => {
-                        let (title, lines) = probe.terminal.detection_snapshot();
-                        manifest.detect(&Snapshot {
-                            title: &title,
-                            lines: &lines,
-                        })
-                    }
-                },
-                None => Detection {
-                    state: AgentState::Unknown,
-                    rule: None,
-                },
-            }
-        } else {
-            Detection {
-                state: AgentState::Unknown,
-                rule: None,
-            }
-        };
-        let agent = manifest.map(|m| m.id.clone());
         let title = obs.title.clone().unwrap_or_else(|| probe.terminal.title());
         RuntimeObservation {
-            agent,
+            manifest,
             obs,
-            detection,
             title,
             has_live_session,
         }
@@ -702,21 +748,12 @@ impl Server {
                 .filter(|(id, runtime)| {
                     force || last_seq.get(*id) != Some(&runtime.terminal.output_seq())
                 })
-                .map(|(id, runtime)| {
+                .map(|(&id, runtime)| {
                     let known_session = inner
                         .state
-                        .get(*id)
+                        .get(id)
                         .and_then(|pane| pane.agent_session.clone());
-                    RuntimeProbe {
-                        id: *id,
-                        terminal: Arc::clone(&runtime.terminal),
-                        pgid: runtime.foreground_pgid(),
-                        known_session,
-                        live_cwd: runtime
-                            .pid()
-                            .and_then(pane::live_cwd)
-                            .map(|cwd| cwd.display().to_string()),
-                    }
+                    RuntimeProbe::capture(id, runtime, known_session)
                 })
                 .collect()
         };
@@ -733,7 +770,27 @@ impl Server {
                     .pgid
                     .is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
             let lookup = force || !confirmed;
-            let observed = self.observe_runtime(&probe, &groups, lookup, true);
+            let observed = self.observe_runtime(&probe, &groups, lookup);
+            let agent = observed.manifest.map(|m| m.id.clone());
+            let detection = match observed.manifest {
+                Some(manifest) => match observed.obs.status {
+                    Some(state) => Detection {
+                        state,
+                        rule: (state != AgentState::Idle).then(|| "plugin".into()),
+                    },
+                    None => {
+                        let (title, lines) = probe.terminal.detection_snapshot();
+                        manifest.detect(&Snapshot {
+                            title: &title,
+                            lines: &lines,
+                        })
+                    }
+                },
+                None => Detection {
+                    state: AgentState::Unknown,
+                    rule: None,
+                },
+            };
 
             let (same_runtime, status_changed, updated) = {
                 let mut inner = self.inner.lock().unwrap();
@@ -746,11 +803,11 @@ impl Server {
                 } else {
                     let status_changed = inner.state.apply_detection(
                         id,
-                        observed.agent.clone(),
-                        observed.detection.clone(),
+                        agent.clone(),
+                        detection.clone(),
                         unix_millis(SystemTime::now()),
                     );
-                    let resume_changed = if let Some(owner) = observed.agent.clone() {
+                    let resume_changed = if let Some(owner) = agent.clone() {
                         inner.state.set_agent_resume(
                             id,
                             owner,
@@ -783,7 +840,7 @@ impl Server {
             if status_changed {
                 self.emit(
                     events::PANE_AGENT_STATUS_CHANGED,
-                    json!({ "pane": id, "agent": observed.agent, "status": observed.detection.state }),
+                    json!({ "pane": id, "agent": agent, "status": detection.state }),
                 );
             }
             if let Some(info) = updated {
@@ -979,6 +1036,7 @@ fn monitor(server: &Server) {
 }
 
 async fn handle_client(server: Arc<Server>, stream: UnixStream) {
+    let registration = server.register_client();
     let (read_half, mut write_half) = stream.into_split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMessage>();
     let writer = tokio::spawn(async move {
@@ -1024,7 +1082,8 @@ async fn handle_client(server: Arc<Server>, stream: UnixStream) {
             }
             // Everything else runs in order, so keystrokes are never reordered.
             _ => {
-                let result = dispatch(&server, &request.method, request.params).await;
+                let result =
+                    dispatch(&server, registration.id, &request.method, request.params).await;
                 let _ = tx.send(to_response(id, result));
             }
         }
@@ -1053,13 +1112,32 @@ async fn forward_events(
     }
 }
 
-async fn dispatch(server: &Arc<Server>, method: &str, params: Value) -> Result<Value> {
+async fn run_blocking<T, F>(server: &Arc<Server>, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Server) -> Result<T> + Send + 'static,
+{
+    let server = Arc::clone(server);
+    tokio::task::spawn_blocking(move || f(&server)).await?
+}
+
+async fn dispatch(
+    server: &Arc<Server>,
+    client_id: ClientId,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
     match method {
         methods::SERVER_PING => Ok(json!({ "version": env!("CARGO_PKG_VERSION") })),
         methods::SERVER_STOP => {
             server.shutdown.notify_one();
             Ok(json!({}))
         }
+        methods::CLIENT_SET_FOCUS => {
+            server.set_client_focus(client_id, parse(params)?);
+            Ok(json!({}))
+        }
+        methods::CLIENT_LIST => Ok(json!(server.list_clients())),
         methods::PANE_CREATE => Ok(json!(server.create_pane(parse(params)?)?)),
         methods::PANE_LIST => Ok(json!(server.inner.lock().unwrap().state.list())),
         methods::PANE_GET => {
@@ -1112,23 +1190,28 @@ async fn dispatch(server: &Arc<Server>, method: &str, params: Value) -> Result<V
         methods::PANE_RENAME => Ok(json!(server.rename_pane(parse(params)?)?)),
         methods::PANE_SET_SEEN => {
             let p: SetSeenParams = parse(params)?;
-            let server = Arc::clone(server);
-            let info = tokio::task::spawn_blocking(move || server.set_pane_seen(p)).await??;
-            Ok(json!(info))
+            Ok(json!(
+                run_blocking(server, move |s| s.set_pane_seen(p)).await?
+            ))
         }
         methods::PANE_ARCHIVE => {
             let p: PaneParams = parse(params)?;
-            let server = Arc::clone(server);
-            let info = tokio::task::spawn_blocking(move || server.archive_pane(p.pane)).await??;
-            Ok(json!(info))
+            Ok(json!(
+                run_blocking(server, move |s| s.archive_pane(p.pane)).await?
+            ))
         }
         methods::PANE_UNARCHIVE => {
             let p: UnarchivePaneParams = parse(params)?;
-            let server = Arc::clone(server);
-            let info = tokio::task::spawn_blocking(move || server.unarchive_pane(p)).await??;
-            Ok(json!(info))
+            Ok(json!(
+                run_blocking(server, move |s| s.unarchive_pane(p)).await?
+            ))
         }
         methods::PANE_MOVE => server.move_pane(parse(params)?),
+        methods::PANE_FOCUS => {
+            let p: PaneParams = parse(params)?;
+            server.focus_pane(p.pane)?;
+            Ok(json!({}))
+        }
         methods::FOLDER_LIST => Ok(json!(server.inner.lock().unwrap().state.folders())),
         methods::FOLDER_CREATE => Ok(json!(server.create_folder(parse(params)?)?)),
         methods::FOLDER_RENAME => Ok(json!(server.rename_folder(parse(params)?)?)),
@@ -1140,8 +1223,7 @@ async fn dispatch(server: &Arc<Server>, method: &str, params: Value) -> Result<V
         }
         methods::PANE_CLOSE => {
             let p: PaneParams = parse(params)?;
-            let server = Arc::clone(server);
-            tokio::task::spawn_blocking(move || server.close_pane(p.pane)).await??;
+            run_blocking(server, move |s| s.close_pane(p.pane)).await?;
             Ok(json!({}))
         }
         _ => bail!("unknown method {method:?}"),
@@ -1288,5 +1370,154 @@ mod tests {
             folder(json!({ "pane": 1, "index": 0, "folder": 2 })),
             Some(Some(2))
         );
+    }
+
+    #[test]
+    fn focus_pane_expands_collapsed_folder_and_emits_event() {
+        let server = Server::new(PathBuf::from("/tmp/aterm-test.sock"));
+        let folder = server
+            .create_folder(FolderNameParams {
+                name: "work".into(),
+            })
+            .unwrap();
+        server
+            .set_folder_collapsed(SetFolderCollapsedParams {
+                folder: folder.id,
+                collapsed: true,
+            })
+            .unwrap();
+        {
+            let mut inner = server.inner.lock().unwrap();
+            let id = inner.state.allocate_id();
+            inner.state.insert(PaneInfo {
+                id,
+                auto_named: true,
+                name: "sh".into(),
+                command: "shell".into(),
+                cwd: "/".into(),
+                rows: 24,
+                cols: 80,
+                agent: None,
+                status: AgentState::Unknown,
+                status_since: 0,
+                rule: None,
+                folder: Some(folder.id),
+                state: PaneState::Active,
+                agent_session: None,
+                agent_args: None,
+                resume_command: None,
+            });
+        }
+        let mut rx = server.events.subscribe();
+
+        assert!(server.focus_pane(999).is_err());
+        server.focus_pane(1).unwrap();
+
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.event, events::FOLDER_UPDATED);
+        assert_eq!(first.data["info"]["collapsed"], false);
+
+        let second = rx.try_recv().unwrap();
+        assert_eq!(second.event, events::PANE_FOCUSED);
+        assert_eq!(second.data["pane"], 1);
+
+        server.focus_pane(1).unwrap();
+        let third = rx.try_recv().unwrap();
+        assert_eq!(third.event, events::PANE_FOCUSED);
+        assert_eq!(third.data["pane"], 1);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn client_set_focus_registers_updates_and_lists_sorted_by_id() {
+        let server = Arc::new(Server::new(PathBuf::from("/tmp/aterm-test.sock")));
+        let first = server.register_client();
+        let transient = server.register_client();
+        let second = server.register_client();
+
+        assert!(server.list_clients().is_empty());
+
+        dispatch(
+            &server,
+            second.id,
+            methods::CLIENT_SET_FOCUS,
+            json!({ "tty": "/dev/ttys002", "pane": 2 }),
+        )
+        .await
+        .unwrap();
+        dispatch(
+            &server,
+            first.id,
+            methods::CLIENT_SET_FOCUS,
+            json!({ "tty": "/dev/ttys001", "pane": null }),
+        )
+        .await
+        .unwrap();
+        dispatch(
+            &server,
+            first.id,
+            methods::CLIENT_SET_FOCUS,
+            json!({ "tty": "/dev/ttys001", "pane": 1 }),
+        )
+        .await
+        .unwrap();
+
+        let listed: Vec<ClientInfo> = serde_json::from_value(
+            dispatch(&server, transient.id, methods::CLIENT_LIST, json!({}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            listed,
+            vec![
+                ClientInfo {
+                    id: first.id,
+                    tty: Some("/dev/ttys001".into()),
+                    pane: Some(1),
+                },
+                ClientInfo {
+                    id: second.id,
+                    tty: Some("/dev/ttys002".into()),
+                    pane: Some(2),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dropping_client_registration_removes_client_immediately() {
+        let server = Arc::new(Server::new(PathBuf::from("/tmp/aterm-test.sock")));
+        let first = server.register_client();
+        let second = server.register_client();
+
+        server.set_client_focus(
+            first.id,
+            ClientFocusParams {
+                tty: Some("/dev/ttys001".into()),
+                pane: Some(1),
+            },
+        );
+        server.set_client_focus(
+            second.id,
+            ClientFocusParams {
+                tty: None,
+                pane: Some(2),
+            },
+        );
+        assert_eq!(server.list_clients().len(), 2);
+
+        drop(first);
+        assert_eq!(
+            server.list_clients(),
+            vec![ClientInfo {
+                id: second.id,
+                tty: None,
+                pane: Some(2),
+            }]
+        );
+
+        drop(second);
+        assert!(server.list_clients().is_empty());
     }
 }

@@ -8,6 +8,7 @@ use clap::Subcommand;
 use serde_json::Value;
 
 use crate::detect::AgentState;
+use crate::protocol::ClientInfo;
 use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
@@ -60,6 +61,12 @@ pub enum Command {
     Agent {
         #[command(subcommand)]
         action: AgentAction,
+    },
+
+    /// Inspect attached TUI clients.
+    Client {
+        #[command(subcommand)]
+        action: ClientAction,
     },
 
     /// Stream server events as JSON lines.
@@ -194,6 +201,12 @@ pub enum PaneAction {
         top_level: bool,
     },
 
+    /// Focus a pane in attached TUI clients, expanding its folder if collapsed.
+    Focus {
+        /// Pane to focus.
+        pane: PaneId,
+    },
+
     /// Kill a pane's process and remove it.
     Close {
         /// Pane to close.
@@ -258,11 +271,22 @@ pub enum AgentAction {
     },
 }
 
+#[derive(Subcommand)]
+pub enum ClientAction {
+    /// List attached TUI clients.
+    List {
+        /// Print clients as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 pub async fn run(command: Command) -> Result<()> {
     match command {
         Command::Server { action, fresh } => handle_server_command(action, fresh).await,
         Command::Pane { action } => handle_pane_command(action).await,
         Command::Folder { action } => handle_folder_command(action).await,
+        Command::Client { action } => handle_client_command(action).await,
         Command::Agent {
             action:
                 AgentAction::Wait {
@@ -315,6 +339,21 @@ async fn handle_pane_command(action: PaneAction) -> Result<()> {
 async fn handle_folder_command(action: FolderAction) -> Result<()> {
     let (conn, _) = Connection::connect_or_spawn().await?;
     folder(&conn, action).await
+}
+
+async fn handle_client_command(action: ClientAction) -> Result<()> {
+    let (conn, _) = Connection::connect_or_spawn().await?;
+    match action {
+        ClientAction::List { json } => {
+            let clients: Vec<ClientInfo> = conn.call_as(methods::CLIENT_LIST, ()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&clients)?);
+            } else {
+                print_client_table(&clients);
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
@@ -430,6 +469,9 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
             )
             .await?;
         }
+        PaneAction::Focus { pane } => {
+            conn.call(methods::PANE_FOCUS, PaneParams { pane }).await?;
+        }
         PaneAction::Close { pane } => {
             conn.call(methods::PANE_CLOSE, PaneParams { pane }).await?;
         }
@@ -496,6 +538,21 @@ fn print_pane_table(panes: &[PaneInfo]) {
             pane.agent.as_deref().unwrap_or("-"),
             status,
             pane.command,
+        );
+    }
+}
+
+fn print_client_table(clients: &[ClientInfo]) {
+    println!("{:<4} {:<6} TTY", "ID", "PANE");
+    for client in clients {
+        let pane = client
+            .pane
+            .map_or_else(|| "-".to_owned(), |id| id.to_string());
+        println!(
+            "{:<4} {:<6} {}",
+            client.id,
+            pane,
+            client.tty.as_deref().unwrap_or("-"),
         );
     }
 }

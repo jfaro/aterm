@@ -244,6 +244,11 @@ impl TestServer {
         self.client.call_raw(method, params)
     }
 
+    fn send_line(&mut self, pane: u64, text: &str) {
+        self.call("pane.send_text", json!({ "pane": pane, "text": text }));
+        self.call("pane.send_keys", json!({ "pane": pane, "keys": ["enter"] }));
+    }
+
     fn stop(mut self) {
         let _ = self.client.call_raw("server.stop", json!({}));
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -327,8 +332,7 @@ fn archive_kills_shell_and_foreground_child_and_blocks_pty_rpcs() {
         "sh -c 'echo $$ > \"{}\"; exec sleep 300'",
         pid_file.display()
     );
-    server.call("pane.send_text", json!({ "pane": pane, "text": cmd }));
-    server.call("pane.send_keys", json!({ "pane": pane, "keys": ["enter"] }));
+    server.send_line(pane, &cmd);
 
     let child_pid: i32 = wait_until(Duration::from_secs(5), || {
         fs::read_to_string(&pid_file)
@@ -474,11 +478,7 @@ fn unarchive_to_plain_shell_skips_agent_resume_and_clears_metadata() {
     assert!(woke["agent"].is_null());
     assert!(woke["agent_session"].is_null());
 
-    server.call(
-        "pane.send_text",
-        json!({ "pane": pane, "text": "echo PLAIN_SHELL_READY" }),
-    );
-    server.call("pane.send_keys", json!({ "pane": pane, "keys": ["enter"] }));
+    server.send_line(pane, "echo PLAIN_SHELL_READY");
 
     wait_until(Duration::from_secs(5), || {
         let read = server.call("pane.read", json!({ "pane": pane }));
@@ -533,14 +533,7 @@ fn server_stop_and_restart_preserves_active_seen_and_archived_panes() {
     )["id"]
         .as_u64()
         .unwrap();
-    server.call(
-        "pane.send_text",
-        json!({ "pane": p_arch_shell, "text": "opencode --auto" }),
-    );
-    server.call(
-        "pane.send_keys",
-        json!({ "pane": p_arch_shell, "keys": ["enter"] }),
-    );
+    server.send_line(p_arch_shell, "opencode --auto");
     wait_for_opencode(&mut server, p_arch_shell);
     let info_arch_shell = server.call("pane.archive", json!({ "pane": p_arch_shell }));
     assert_eq!(info_arch_shell["state"], "archived");
@@ -830,14 +823,7 @@ fn archived_pane_cwd_survives_restart_while_directory_is_missing() {
     assert_eq!(woke["cwd"], ephemeral_str);
 
     let pwd_file = env.root.join("woke.pwd");
-    server2.call(
-        "pane.send_text",
-        json!({ "pane": restored_id, "text": format!("pwd > \"{}\"", pwd_file.display()) }),
-    );
-    server2.call(
-        "pane.send_keys",
-        json!({ "pane": restored_id, "keys": ["enter"] }),
-    );
+    server2.send_line(restored_id, &format!("pwd > \"{}\"", pwd_file.display()));
     let actual_cwd = wait_until(Duration::from_secs(5), || {
         fs::read_to_string(&pwd_file)
             .ok()
@@ -925,8 +911,7 @@ fn archive_kills_background_job_in_pty_session() {
         "set -m; sh -c 'trap \"\" HUP TERM; echo $$ > \"{}\"; exec sleep 300' &",
         pid_file.display()
     );
-    server.call("pane.send_text", json!({ "pane": pane, "text": cmd }));
-    server.call("pane.send_keys", json!({ "pane": pane, "keys": ["enter"] }));
+    server.send_line(pane, &cmd);
 
     let bg_pid: i32 = wait_until(Duration::from_secs(5), || {
         fs::read_to_string(&pid_file)
@@ -957,11 +942,7 @@ fn plain_shell_auto_name_resets_after_unarchive_and_restart() {
         .as_u64()
         .unwrap();
 
-    server.call(
-        "pane.send_text",
-        json!({ "pane": pane, "text": r#"printf '\033]2;vim notes.md\007'"# }),
-    );
-    server.call("pane.send_keys", json!({ "pane": pane, "keys": ["enter"] }));
+    server.send_line(pane, r#"printf '\033]2;vim notes.md\007'"#);
     wait_until(Duration::from_secs(5), || {
         let info = server.call("pane.get", json!({ "pane": pane }));
         (info["name"] == "vim notes.md").then_some(())
@@ -979,11 +960,7 @@ fn plain_shell_auto_name_resets_after_unarchive_and_restart() {
     });
 
     // Same behavior across server stop & restart for a live plain shell.
-    server.call(
-        "pane.send_text",
-        json!({ "pane": pane, "text": r#"printf '\033]2;vim notes.md\007'"# }),
-    );
-    server.call("pane.send_keys", json!({ "pane": pane, "keys": ["enter"] }));
+    server.send_line(pane, r#"printf '\033]2;vim notes.md\007'"#);
     wait_until(Duration::from_secs(5), || {
         let info = server.call("pane.get", json!({ "pane": pane }));
         (info["name"] == "vim notes.md").then_some(())

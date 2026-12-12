@@ -25,7 +25,6 @@ pub use v2::Session as SavedSession;
 
 mod v1 {
     use serde::Deserialize;
-    use serde::Serialize;
 
     use crate::agent::SessionId;
     use crate::detect::AgentState;
@@ -36,7 +35,7 @@ mod v1 {
 
     pub const VERSION: u32 = 1;
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Deserialize)]
     pub struct PaneInfo {
         pub id: PaneId,
         pub name: String,
@@ -56,15 +55,14 @@ mod v1 {
         #[serde(
             default,
             alias = "claude_session",
-            deserialize_with = "lenient_session",
-            skip_serializing_if = "Option::is_none"
+            deserialize_with = "lenient_session"
         )]
         pub agent_session: Option<SessionId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         pub agent_args: Option<Vec<String>>,
     }
 
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[derive(Deserialize)]
     pub struct Session {
         pub folders: Vec<FolderInfo>,
         pub panes: Vec<PaneInfo>,

@@ -6,6 +6,7 @@ mod render;
 mod selection;
 mod view;
 
+use std::ffi::CStr;
 use std::io::Write;
 use std::io::stdout;
 use std::sync::Arc;
@@ -43,6 +44,7 @@ use crate::protocol::PaneInfo;
 use crate::protocol::PaneState;
 use crate::protocol::events;
 use crate::protocol::methods;
+use crate::protocol::params::ClientFocusParams;
 use crate::protocol::params::CreatePaneParams;
 use crate::protocol::params::FolderNameParams;
 use crate::protocol::params::FolderParams;
@@ -81,6 +83,8 @@ const TOAST_DURATION: Duration = Duration::from_millis(1500);
 
 /// Lines scrolled per wheel notch.
 const WHEEL_LINES: usize = 3;
+
+const TTY_BUF_LEN: usize = 1024;
 
 pub async fn attach(sidebar_width: u16) -> Result<()> {
     // A pane's shell inherits the server's socket, so attaching from inside one
@@ -134,6 +138,8 @@ impl Command for MouseReporting {
 struct App {
     conn: Arc<Connection>,
     view: View,
+    tty: Option<String>,
+    reported_focus: Option<Option<PaneId>>,
     screen_area: Rect,
     pane_area: Rect,
     sidebar_area: Rect,
@@ -147,6 +153,8 @@ impl App {
         Self {
             conn,
             view: View::new(sidebar),
+            tty: tty_for_fd(libc::STDIN_FILENO),
+            reported_focus: None,
             screen_area: Rect::default(),
             pane_area: Rect::default(),
             sidebar_area: Rect::default(),
@@ -173,6 +181,7 @@ impl App {
             if self.screen_dirty {
                 self.refresh_screen().await;
             }
+            self.sync_focus().await;
             terminal.draw(|frame| render::render(frame, &self.view, SystemTime::now()))?;
 
             // Redraws periodically so status icons animate and durations keep
@@ -222,6 +231,14 @@ impl App {
                     self.screen_dirty = true;
                 }
             }
+            events::PANE_FOCUSED => {
+                if let Some(id) = pane {
+                    self.view.focused = Some(id);
+                    self.view.selected_folder = None;
+                    self.list_dirty = true;
+                    self.screen_dirty = true;
+                }
+            }
             _ => self.list_dirty = true,
         }
     }
@@ -268,22 +285,25 @@ impl App {
             // A folder row stays selected until another row is, so plain Enter
             // toggles it rather than falling through to the pane behind it.
             self.toggle_selected_folder_collapsed().await;
-        } else if self.view.selected_folder().is_none()
-            && let Some(pane) = self
-                .view
-                .focused_pane()
-                .filter(|pane| pane.state == PaneState::Archived)
-                .cloned()
+        } else if let Some(pane) = self
+            .view
+            .focused_pane()
+            .filter(|pane| pane.state == PaneState::Archived)
+            .cloned()
         {
             let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::ALT);
             match key.code {
                 KeyCode::Enter if plain => self.unarchive_pane(pane.id, false).await,
                 KeyCode::Char('c') if plain => {
+                    self.view.selected_folder = None;
                     let cmd = pane.resume_command.as_deref().unwrap_or(&pane.command);
                     self.copy_to_clipboard(cmd);
                 }
-                KeyCode::Char('s') if plain => self.unarchive_pane(pane.id, true).await,
+                KeyCode::Char('s') if plain => {
+                    self.view.selected_folder = None;
+                    self.unarchive_pane(pane.id, true).await;
+                }
                 _ => {}
             }
         } else if let Some(pane_input) = input::translate(&key) {
@@ -855,6 +875,36 @@ impl App {
         self.view.scrollback = scrollback;
         self.view.alternate_screen = alternate_screen;
     }
+
+    async fn sync_focus(&mut self) {
+        if self.reported_focus == Some(self.view.focused) {
+            return;
+        }
+        let params = ClientFocusParams {
+            tty: self.tty.clone(),
+            pane: self.view.focused,
+        };
+        if self
+            .conn
+            .call(methods::CLIENT_SET_FOCUS, params)
+            .await
+            .is_ok()
+        {
+            self.reported_focus = Some(self.view.focused);
+        }
+    }
+}
+
+fn tty_for_fd(fd: libc::c_int) -> Option<String> {
+    let mut buf = [0 as libc::c_char; TTY_BUF_LEN];
+    // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+    let rc = unsafe { libc::ttyname_r(fd, buf.as_mut_ptr(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `ttyname_r` returned 0, so `buf` holds a NUL-terminated C string.
+    let name = unsafe { CStr::from_ptr(buf.as_ptr()) };
+    name.to_str().ok().map(str::to_owned)
 }
 
 /// Reads terminal events on a dedicated thread, which exits once the receiver is dropped.
@@ -877,4 +927,14 @@ fn spawn_terminal_reader() -> mpsc::UnboundedReceiver<event::Event> {
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tty_for_fd_returns_none_for_invalid_fd() {
+        assert_eq!(tty_for_fd(-1), None);
+    }
 }

@@ -16,6 +16,7 @@ use crate::detect::AgentState;
 
 pub type PaneId = u32;
 pub type FolderId = u32;
+pub type ClientId = u64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -158,6 +159,19 @@ pub struct FolderInfo {
     pub collapsed: bool,
 }
 
+/// An attached TUI client reporting its focused pane.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClientInfo {
+    /// Unique for the server's lifetime; never reused.
+    pub id: ClientId,
+
+    /// Controlling terminal device path, if stdin is a TTY.
+    pub tty: Option<String>,
+
+    /// Pane currently focused by this client, or `None` when no pane exists.
+    pub pane: Option<PaneId>,
+}
+
 /// Milliseconds since the Unix epoch, saturating at zero for pre-epoch clocks.
 pub fn unix_millis(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
@@ -190,6 +204,7 @@ pub mod methods {
     pub const PANE_ARCHIVE: &str = "pane.archive";
     pub const PANE_UNARCHIVE: &str = "pane.unarchive";
     pub const PANE_MOVE: &str = "pane.move";
+    pub const PANE_FOCUS: &str = "pane.focus";
     pub const PANE_CLOSE: &str = "pane.close";
 
     // Folder actions.
@@ -199,6 +214,10 @@ pub mod methods {
     pub const FOLDER_SET_COLLAPSED: &str = "folder.set_collapsed";
     pub const FOLDER_MOVE: &str = "folder.move";
     pub const FOLDER_DELETE: &str = "folder.delete";
+
+    // Client actions.
+    pub const CLIENT_SET_FOCUS: &str = "client.set_focus";
+    pub const CLIENT_LIST: &str = "client.list";
 }
 
 /// Request param shapes, shared by clients (which build and serialize them)
@@ -332,6 +351,12 @@ pub mod params {
         pub timeout_ms: Option<u64>,
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct ClientFocusParams {
+        pub tty: Option<String>,
+        pub pane: Option<PaneId>,
+    }
+
     /// Wraps a field that is present, even as `null`, in `Some`, so that with
     /// `#[serde(default)]` an absent field is told apart from a `null` one.
     fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -347,6 +372,7 @@ pub mod events {
     pub const PANE_CREATED: &str = "pane.created";
     pub const PANE_UPDATED: &str = "pane.updated";
     pub const PANE_MOVED: &str = "pane.moved";
+    pub const PANE_FOCUSED: &str = "pane.focused";
     pub const PANE_OUTPUT_CHANGED: &str = "pane.output_changed";
     pub const PANE_AGENT_STATUS_CHANGED: &str = "pane.agent_status_changed";
     pub const PANE_EXITED: &str = "pane.exited";

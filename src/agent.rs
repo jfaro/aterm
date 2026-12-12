@@ -215,12 +215,8 @@ pub enum ResumeAction {
 impl ResumeAction {
     /// Derives the resume action for `pane` in `cwd`.
     pub fn for_pane(pane: &PaneInfo, cwd: &Path) -> Self {
-        let resumable = pane
-            .agent
-            .as_deref()
-            .and_then(ResumableAgent::from_manifest_id);
         let from_shell = pane.command == "shell";
-        match (resumable, from_shell) {
+        match (resumable_agent(pane), from_shell) {
             (Some(agent), _) => {
                 let cmd = agent.restore_command(
                     pane.agent_session.as_ref(),
@@ -242,12 +238,7 @@ impl ResumeAction {
     /// True when resuming `pane` opens a plain interactive shell without
     /// running any command or resumable agent.
     pub fn is_plain_shell(pane: &PaneInfo) -> bool {
-        pane.command == "shell"
-            && pane
-                .agent
-                .as_deref()
-                .and_then(ResumableAgent::from_manifest_id)
-                .is_none()
+        pane.command == "shell" && resumable_agent(pane).is_none()
     }
 
     /// True when resuming opens a plain interactive shell rather than a command.
@@ -272,6 +263,12 @@ impl ResumeAction {
                 .to_owned(),
         }
     }
+}
+
+fn resumable_agent(pane: &PaneInfo) -> Option<ResumableAgent> {
+    pane.agent
+        .as_deref()
+        .and_then(ResumableAgent::from_manifest_id)
 }
 
 #[cfg(test)]

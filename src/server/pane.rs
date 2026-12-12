@@ -579,12 +579,6 @@ impl PaneRuntime {
         Self::terminate_slice(&mut runtimes);
     }
 
-    /// Signals every process group in the PTY's session, escalating to
-    /// `SIGKILL` if anything survives [`GRACEFUL_KILL_TIMEOUT`].
-    fn terminate(&mut self) {
-        Self::terminate_slice(std::slice::from_mut(self));
-    }
-
     fn terminate_slice(runtimes: &mut [Self]) {
         if runtimes.iter().all(|rt| rt.exited || rt.terminated) {
             return;
@@ -611,9 +605,13 @@ impl PaneRuntime {
                     continue;
                 }
                 for &pgid in pgids {
-                    signal_group(pgid, libc::SIGKILL);
+                    if group_alive(pgid) {
+                        signal_group(pgid, libc::SIGKILL);
+                    }
                 }
-                let _ = runtimes[*idx].child.kill();
+                if !runtimes[*idx].exited {
+                    let _ = runtimes[*idx].child.kill();
+                }
             }
             wait_all_until_gone(runtimes, &targets, FORCE_KILL_WAIT);
         }
@@ -626,18 +624,13 @@ impl PaneRuntime {
     fn teardown_pgids(&self, procs: &[(i32, i32)]) -> Vec<i32> {
         // SAFETY: `getpgrp` has no preconditions and cannot fail.
         let own_pgid = unsafe { libc::getpgrp() };
-        let own_pid = std::process::id() as i32;
         let child_pid = self
             .child
             .process_id()
             .and_then(|pid| i32::try_from(pid).ok());
         let mut pgids = Vec::with_capacity(2);
         let mut push = |candidate: i32| {
-            if candidate > 0
-                && candidate != own_pgid
-                && candidate != own_pid
-                && !pgids.contains(&candidate)
-            {
+            if candidate > 0 && candidate != own_pgid && !pgids.contains(&candidate) {
                 pgids.push(candidate);
             }
         };
@@ -721,7 +714,7 @@ fn group_alive(pgid: i32) -> bool {
 
 impl Drop for PaneRuntime {
     fn drop(&mut self) {
-        self.terminate();
+        Self::terminate_slice(std::slice::from_mut(self));
     }
 }
 

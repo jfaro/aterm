@@ -22,6 +22,7 @@ aterm pane seen 3                       # acknowledge idle pane 3: keep it runni
 aterm pane unseen 3
 aterm pane archive 3                    # stop pane 3's process and PTY (zero RAM), keep metadata to resume
 aterm pane unarchive 3                  # resume pane 3 (add --shell for a plain shell instead)
+aterm pane focus 3                      # focus pane 3 in attached TUI clients (expanding its folder if collapsed)
 
 # Folders.
 aterm folder create backend             # prints the folder's id
@@ -32,6 +33,7 @@ aterm folder rename 1 api
 aterm folder delete 1                   # its panes move to the top level
 
 # Monitoring.
+aterm client list                       # list attached TUI clients and their focused panes
 aterm agent wait 1 --status idle --timeout 600
 aterm events                            # stream events as JSON lines
 aterm server stop
@@ -139,18 +141,25 @@ and replies look like `{"id": 1, "result": …}` or `{"id": 1, "error": "…"}`.
 | `pane.archive`    | `pane`                                       |
 | `pane.unarchive`  | `pane`, `shell?` (boolean, default `false`)  |
 | `pane.move`       | `pane`, `index` (0-based within the group, clamped), `folder?` (omit to stay, `null` for the top level) |
+| `pane.focus`      | `pane` (focuses in attached TUI clients, expanding its folder if collapsed) |
 | `pane.close`      | `pane`                                       |
 | `folder.list`     |                                              |
 | `folder.create`   | `name` (not blank)                           |
 | `folder.rename`   | `folder`, `name` (not blank)                 |
 | `folder.delete`   | `folder` (its panes move to the top level)   |
+| `client.list`     |                                              |
+| `client.set_focus`| `tty?`, `pane?` (registers/updates this connection's focused pane) |
 | `agent.wait`      | `pane`, `status`, `timeout_ms?`              |
 | `events.subscribe`|                                              |
 
 Events (`{"event": …, "data": {"pane": id, …}}`): `pane.created`, `pane.updated`,
-`pane.moved`, `pane.output_changed`, `pane.agent_status_changed`, `pane.exited`, `pane.closed`.
+`pane.moved`, `pane.focused`, `pane.output_changed`, `pane.agent_status_changed`, `pane.exited`, `pane.closed`.
 Folder events carry `{"folder": id, …}`: `folder.created`, `folder.updated`, `folder.deleted`.
 Deleting a folder also sends `pane.moved` for each of its panes.
+
+Attached TUI clients report their controlling TTY and focused pane via `client.set_focus`.
+Entries are ephemeral per connection and are removed as soon as the client disconnects,
+so `client.list` (`aterm client list [--json]`) always reflects only live TUI clients.
 
 ### Detection manifests
 
