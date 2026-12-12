@@ -40,6 +40,7 @@ use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
+use crate::protocol::PaneState;
 use crate::protocol::events;
 use crate::protocol::methods;
 use crate::protocol::params::CreatePaneParams;
@@ -55,8 +56,9 @@ use crate::protocol::params::RenamePaneParams;
 use crate::protocol::params::ResizeParams;
 use crate::protocol::params::SendKeysParams;
 use crate::protocol::params::SendTextParams;
-use crate::protocol::params::SetArchivedParams;
 use crate::protocol::params::SetFolderCollapsedParams;
+use crate::protocol::params::SetSeenParams;
+use crate::protocol::params::UnarchivePaneParams;
 use crate::rpc::Connection;
 use input::PaneInput;
 use keybindings::PrefixAction;
@@ -253,6 +255,12 @@ impl App {
         }
     }
 
+    fn focused_is_archived(&self) -> bool {
+        self.view
+            .focused_pane()
+            .is_some_and(|pane| pane.state == PaneState::Archived)
+    }
+
     async fn on_normal_key(&mut self, key: KeyEvent) {
         if input::is_prefix(&key) {
             self.view.mode = Mode::Prefix;
@@ -260,6 +268,24 @@ impl App {
             // A folder row stays selected until another row is, so plain Enter
             // toggles it rather than falling through to the pane behind it.
             self.toggle_selected_folder_collapsed().await;
+        } else if self.view.selected_folder().is_none()
+            && let Some(pane) = self
+                .view
+                .focused_pane()
+                .filter(|pane| pane.state == PaneState::Archived)
+                .cloned()
+        {
+            let plain = !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Enter if plain => self.unarchive_pane(pane.id, false).await,
+                KeyCode::Char('c') if plain => {
+                    let cmd = pane.resume_command.as_deref().unwrap_or(&pane.command);
+                    self.copy_to_clipboard(cmd);
+                }
+                KeyCode::Char('s') if plain => self.unarchive_pane(pane.id, true).await,
+                _ => {}
+            }
         } else if let Some(pane_input) = input::translate(&key) {
             self.send_to_focused(pane_input).await;
         }
@@ -303,7 +329,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(row) = self.sidebar_row(position) {
                     self.change_focus(|view| view.select(row));
-                } else {
+                } else if !self.focused_is_archived() {
                     self.view.selection = self
                         .view
                         .focused
@@ -372,9 +398,14 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.copy_to_clipboard(&text);
+    }
+
+    /// Sends `text` to the outer terminal's clipboard via OSC 52 and shows a toast.
+    fn copy_to_clipboard(&mut self, text: &str) {
         let mut out = stdout();
         let copied = out
-            .write_all(selection::osc52(&text).as_bytes())
+            .write_all(selection::osc52(text).as_bytes())
             .and_then(|()| out.flush());
         match copied {
             Ok(()) => {
@@ -391,7 +422,7 @@ impl App {
     /// if it asked for mouse reports, as arrow keys on the alternate screen
     /// (which has no history), and otherwise through the pane's scrollback.
     async fn on_wheel(&mut self, up: bool, position: Position) {
-        if !self.pane_area.contains(position) {
+        if !self.pane_area.contains(position) || self.focused_is_archived() {
             return;
         }
         self.view.selection = None;
@@ -457,14 +488,37 @@ impl App {
                     self.view.mode = Mode::Prompt { kind, input };
                 }
             }
+            PrefixAction::ToggleSeen => {
+                if let Some(pane) = self.view.focused_pane() {
+                    match pane.state {
+                        PaneState::Archived => {
+                            self.view.message =
+                                Some("pane is archived (press Enter or ctrl-b Z to resume)".into());
+                        }
+                        PaneState::Active | PaneState::Seen => {
+                            let params = SetSeenParams {
+                                pane: pane.id,
+                                seen: pane.state == PaneState::Active,
+                            };
+                            self.call_reporting_errors(methods::PANE_SET_SEEN, params)
+                                .await;
+                        }
+                    }
+                }
+            }
             PrefixAction::ToggleArchived => {
                 if let Some(pane) = self.view.focused_pane() {
-                    let params = SetArchivedParams {
-                        pane: pane.id,
-                        archived: !pane.archived,
-                    };
-                    self.call_reporting_errors(methods::PANE_SET_ARCHIVED, params)
-                        .await;
+                    let id = pane.id;
+                    match pane.state {
+                        PaneState::Archived => self.unarchive_pane(id, false).await,
+                        PaneState::Active | PaneState::Seen => {
+                            self.call_reporting_errors(
+                                methods::PANE_ARCHIVE,
+                                PaneParams { pane: id },
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
             PrefixAction::ToggleFolderCollapsed => self.toggle_selected_folder_collapsed().await,
@@ -679,10 +733,20 @@ impl App {
         }
     }
 
+    async fn unarchive_pane(&mut self, pane: PaneId, shell: bool) {
+        self.call_reporting_errors(methods::PANE_UNARCHIVE, UnarchivePaneParams { pane, shell })
+            .await;
+        self.list_dirty = true;
+        self.screen_dirty = true;
+    }
+
     async fn send_to_focused(&mut self, pane_input: PaneInput) {
         let Some(pane) = self.view.focused else {
             return;
         };
+        if self.focused_is_archived() {
+            return;
+        }
         // Input goes to the pane on screen, so the sidebar follows it there.
         self.view.selected_folder = None;
         // Typing returns a scrolled-back view to the live screen.
@@ -749,6 +813,14 @@ impl App {
         let (rows, cols) = (self.pane_area.height.max(1), self.pane_area.width.max(1));
         let mut screen = vt100::Parser::new(rows, cols, 0);
         let pane = self.view.focused;
+        if self.focused_is_archived() {
+            self.view.screen = screen;
+            self.view.screen_pane = pane;
+            self.view.scrollback = 0;
+            self.view.alternate_screen = false;
+            self.view.selection = None;
+            return;
+        }
         // A newly focused pane starts out live.
         let requested = if pane == self.view.screen_pane {
             self.view.scrollback

@@ -18,8 +18,10 @@ aterm pane read 1 --lines 20
 aterm pane send-text 1 'fix the failing test' --enter
 aterm pane send-keys 1 down enter       # named keys: enter, esc, ctrl-c, alt-left, f5, …
 aterm pane move 3 1                     # move pane 3 to the top of its folder (or the top level)
-aterm pane archive 3                    # done with pane 3 for now: keep it open, stop showing green
-aterm pane unarchive 3
+aterm pane seen 3                       # acknowledge idle pane 3: keep it running, clear green dot to gray ○
+aterm pane unseen 3
+aterm pane archive 3                    # stop pane 3's process and PTY (zero RAM), keep metadata to resume
+aterm pane unarchive 3                  # resume pane 3 (add --shell for a plain shell instead)
 
 # Folders.
 aterm folder create backend             # prints the folder's id
@@ -44,12 +46,19 @@ detected agent and then the program name. Renaming pins the name; renaming to
 an empty name (`ctrl-b r`, clear, enter, or `aterm pane rename <id>`) goes
 back to automatic naming.
 
-Archive a pane when you're done with its agent for now but want to keep it
-open: its idle `●` (green, waiting on you) becomes a grey `☾`. An archived
-pane still shows the spinner or the red blocked icon, since those are worth
-seeing, and unarchives on its own once its agent moves from its prompt to
-working, i.e. once you give it more work. Archiving is saved with the session
-and survives a server restart.
+Mark a live pane as **seen** (`ctrl-b z` or `aterm pane seen <id>`) when you've
+checked an idle agent and want to keep it running without the green `●` drawing
+your eye: its icon becomes a gray `○`, while working spinners and red blocked
+prompts still show. Seen clears back to active once the agent moves from idle
+or blocked to working.
+
+**Archive** a pane (`ctrl-b Z` or `aterm pane archive <id>`) to stop its
+process group and drop its PTY completely (zero RAM) while keeping its title,
+folder, working directory, agent, and session id in the sidebar with a gray `■`
+icon. Archived panes survive server stops and crashes without respawning. Focus
+an archived pane and press `Enter` (or `ctrl-b Z`) to resume its exact session,
+`c` to copy the resume command, or `s` to reopen it as a plain shell. Plain
+shells show `>` in the sidebar.
 
 Folders group panes in the sidebar, below the panes that aren't in one. A
 folder always has a name, and deleting it moves its panes to the top level
@@ -71,7 +80,8 @@ Prefix is `ctrl-b`, followed by:
 | `J`/`shift-↓` | move focused pane down, into the next folder at its end |
 | `K`/`shift-↑` | move focused pane up, into the previous folder at its start |
 | `r`           | rename the selected pane or folder                  |
-| `z`           | archive the focused pane, or unarchive it           |
+| `z`           | mark the focused pane seen or unseen                |
+| `Z`           | archive the focused pane, or resume it              |
 | `x`           | close the selected pane, or delete the selected folder |
 | `<`/`>`       | shrink/grow sidebar, enter resize mode              |
 | `b`           | hide/show sidebar                                   |
@@ -125,7 +135,9 @@ and replies look like `{"id": 1, "result": …}` or `{"id": 1, "error": "…"}`.
 | `pane.send_keys`  | `pane`, `keys: [..]`                         |
 | `pane.resize`     | `pane`, `rows`, `cols`                       |
 | `pane.rename`     | `pane`, `name?` (omit or blank to auto-name) |
-| `pane.set_archived` | `pane`, `archived`                         |
+| `pane.set_seen`   | `pane`, `seen`                               |
+| `pane.archive`    | `pane`                                       |
+| `pane.unarchive`  | `pane`, `shell?` (boolean, default `false`)  |
 | `pane.move`       | `pane`, `index` (0-based within the group, clamped), `folder?` (omit to stay, `null` for the top level) |
 | `pane.close`      | `pane`                                       |
 | `folder.list`     |                                              |

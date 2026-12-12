@@ -34,8 +34,11 @@ use tokio::sync::Notify;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 
+use crate::agent::LiveObservation;
 use crate::agent::LiveSession;
 use crate::agent::ResumableAgent;
+use crate::agent::ResumeAction;
+use crate::agent::SessionId;
 use crate::detect::AgentState;
 use crate::detect::Detection;
 use crate::detect::Detectors;
@@ -48,6 +51,7 @@ use crate::protocol::Event;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
+use crate::protocol::PaneState;
 use crate::protocol::Request;
 use crate::protocol::Response;
 use crate::protocol::ServerMessage;
@@ -66,8 +70,9 @@ use crate::protocol::params::RenamePaneParams;
 use crate::protocol::params::ResizeParams;
 use crate::protocol::params::SendKeysParams;
 use crate::protocol::params::SendTextParams;
-use crate::protocol::params::SetArchivedParams;
 use crate::protocol::params::SetFolderCollapsedParams;
+use crate::protocol::params::SetSeenParams;
+use crate::protocol::params::UnarchivePaneParams;
 use crate::protocol::params::WaitParams;
 use crate::protocol::unix_millis;
 use crate::session;
@@ -79,6 +84,8 @@ use pane::SpawnSpec;
 use pane::Terminal;
 use state::AppState;
 use state::no_such_folder;
+use state::no_such_pane;
+use state::pane_is_archived;
 
 const OUTPUT_TICK: Duration = Duration::from_millis(16);
 /// Detection runs every this many output ticks (~250ms).
@@ -135,9 +142,17 @@ pub async fn run(fresh: bool) -> Result<()> {
     let _ = tokio::task::spawn_blocking(move || {
         final_server.detect(&mut HashMap::new(), &mut HashMap::new(), true);
         final_server.save_session();
+        let runtimes: Vec<PaneRuntime> = final_server
+            .inner
+            .lock()
+            .unwrap()
+            .runtimes
+            .drain()
+            .map(|(_, runtime)| runtime)
+            .collect();
+        PaneRuntime::terminate_all(runtimes);
     })
     .await;
-    server.inner.lock().unwrap().runtimes.clear();
     let _ = std::fs::remove_file(&socket);
     Ok(())
 }
@@ -158,6 +173,9 @@ fn prepare_socket(socket: &Path) -> Result<()> {
 
 struct Server {
     inner: Mutex<Inner>,
+    /// Serializes session snapshots and writes to disk. Lock order: always
+    /// acquire `save_lock` before `inner`, never `inner` before `save_lock`.
+    save_lock: Mutex<()>,
     events: broadcast::Sender<Event>,
     detectors: Detectors,
     socket: PathBuf,
@@ -171,10 +189,39 @@ struct Inner {
     runtimes: HashMap<PaneId, PaneRuntime>,
 }
 
+impl Inner {
+    fn runtime(&self, id: PaneId) -> Result<&PaneRuntime> {
+        if let Some(runtime) = self.runtimes.get(&id) {
+            return Ok(runtime);
+        }
+        match self.state.get(id) {
+            Some(pane) if pane.state == PaneState::Archived => Err(pane_is_archived(id)),
+            _ => Err(no_such_pane(id)),
+        }
+    }
+}
+
+struct RuntimeProbe {
+    id: PaneId,
+    terminal: Arc<Terminal>,
+    pgid: Option<i32>,
+    known_session: Option<SessionId>,
+    live_cwd: Option<String>,
+}
+
+struct RuntimeObservation {
+    agent: Option<String>,
+    obs: LiveObservation,
+    detection: Detection,
+    title: String,
+    has_live_session: bool,
+}
+
 impl Server {
     fn new(socket: PathBuf) -> Self {
         Self {
             inner: Mutex::default(),
+            save_lock: Mutex::new(()),
             events: broadcast::channel(1024).0,
             detectors: Detectors::builtin(),
             socket,
@@ -197,9 +244,9 @@ impl Server {
     }
 
     fn terminal(&self, id: PaneId) -> Result<Arc<Terminal>> {
-        let inner = self.inner.lock().unwrap();
-        let runtime = inner.runtimes.get(&id).ok_or_else(|| no_such_pane(id))?;
-        Ok(Arc::clone(&runtime.terminal))
+        Ok(Arc::clone(
+            &self.inner.lock().unwrap().runtime(id)?.terminal,
+        ))
     }
 
     fn create_pane(&self, params: CreatePaneParams) -> Result<PaneInfo> {
@@ -243,9 +290,10 @@ impl Server {
             status_since: unix_millis(SystemTime::now()),
             rule: None,
             folder: params.folder,
-            archived: false,
+            state: PaneState::Active,
             agent_session: None,
             agent_args: None,
+            resume_command: None,
         };
         inner.state.insert(info.clone());
         inner.runtimes.insert(id, runtime);
@@ -268,11 +316,12 @@ impl Server {
     fn resize_pane(&self, params: ResizeParams) -> Result<PaneInfo> {
         let (rows, cols) = (params.rows.max(2), params.cols.max(10));
         let mut inner = self.inner.lock().unwrap();
-        let runtime = inner
-            .runtimes
-            .get(&params.pane)
-            .ok_or_else(|| no_such_pane(params.pane))?;
-        runtime.resize(rows, cols)?;
+        if inner.state.get(params.pane).is_none() {
+            return Err(no_such_pane(params.pane));
+        }
+        if let Some(runtime) = inner.runtimes.get(&params.pane) {
+            runtime.resize(rows, cols)?;
+        }
         let info = inner
             .state
             .get_mut(params.pane)
@@ -310,15 +359,133 @@ impl Server {
         Ok(info)
     }
 
-    fn set_pane_archived(&self, params: SetArchivedParams) -> Result<PaneInfo> {
+    fn set_pane_seen(&self, params: SetSeenParams) -> Result<PaneInfo> {
         let info = self
             .inner
             .lock()
             .unwrap()
             .state
-            .set_archived(params.pane, params.archived)
-            .ok_or_else(|| no_such_pane(params.pane))?
+            .set_seen(params.pane, params.seen)?
             .clone();
+        self.save_session();
+        self.emit(
+            events::PANE_UPDATED,
+            json!({ "pane": info.id, "info": info }),
+        );
+        Ok(info)
+    }
+
+    fn archive_pane(&self, id: PaneId) -> Result<PaneInfo> {
+        let probe = {
+            let inner = self.inner.lock().unwrap();
+            let pane = inner.state.get(id).ok_or_else(|| no_such_pane(id))?;
+            if pane.state == PaneState::Archived {
+                return Ok(pane.clone());
+            }
+            inner.runtimes.get(&id).map(|runtime| RuntimeProbe {
+                id,
+                terminal: Arc::clone(&runtime.terminal),
+                pgid: runtime.foreground_pgid(),
+                known_session: pane.agent_session.clone(),
+                live_cwd: runtime
+                    .pid()
+                    .and_then(pane::live_cwd)
+                    .map(|cwd| cwd.display().to_string()),
+            })
+        };
+
+        // Run one final forced observation outside the lock so latest cwd,
+        // agent session, launch args, and title are captured before killing.
+        let final_obs = probe.map(|probe| {
+            let groups = process::process_groups();
+            let observed = self.observe_runtime(&probe, &groups, true, false);
+            (probe, observed)
+        });
+
+        let (info, runtime) = {
+            let mut inner = self.inner.lock().unwrap();
+            let current = inner.state.get(id).ok_or_else(|| no_such_pane(id))?;
+            if current.state == PaneState::Archived {
+                return Ok(current.clone());
+            }
+            if let Some((probe, observed)) = final_obs
+                && inner
+                    .runtimes
+                    .get(&id)
+                    .is_some_and(|rt| Arc::ptr_eq(&rt.terminal, &probe.terminal))
+            {
+                if let Some(owner) = observed.agent {
+                    if let Some(pane) = inner.state.get_mut(id) {
+                        pane.agent = Some(owner.clone());
+                    }
+                    inner.state.set_agent_resume(
+                        id,
+                        owner,
+                        observed.obs.session,
+                        observed.obs.args,
+                    );
+                }
+                if let Some(cwd) = probe.live_cwd {
+                    inner.state.set_cwd(id, cwd);
+                }
+                if !observed.title.is_empty() {
+                    inner.state.refresh_auto_name(id, &observed.title);
+                }
+            }
+            let pane = inner.state.archive(id, unix_millis(SystemTime::now()))?;
+            pane.resume_command =
+                Some(ResumeAction::for_pane(pane, Path::new(&pane.cwd)).display_command());
+            let info = pane.clone();
+            let runtime = inner.runtimes.remove(&id);
+            (info, runtime)
+        };
+
+        self.save_session();
+        self.emit(events::PANE_UPDATED, json!({ "pane": id, "info": info }));
+        // Drop outside `inner` so process-group termination never blocks other RPCs.
+        drop(runtime);
+        Ok(info)
+    }
+
+    fn unarchive_pane(&self, params: UnarchivePaneParams) -> Result<PaneInfo> {
+        let info = {
+            let mut inner = self.inner.lock().unwrap();
+            let pane = inner
+                .state
+                .get(params.pane)
+                .cloned()
+                .ok_or_else(|| no_such_pane(params.pane))?;
+            if pane.state != PaneState::Archived {
+                bail!("pane {} is not archived", params.pane);
+            }
+            let cwd = resolve_cwd(&pane.cwd);
+            let action = ResumeAction::for_pane(&pane, &cwd);
+            let mode = if params.shell {
+                SpawnMode::Shell
+            } else {
+                spawn_mode(&action)
+            };
+            let runtime = PaneRuntime::spawn(SpawnSpec {
+                id: pane.id,
+                mode,
+                cwd: &cwd,
+                rows: pane.rows,
+                cols: pane.cols,
+                socket: self.socket.clone(),
+            })?;
+            inner.state.set_cwd(params.pane, cwd.display().to_string());
+            let info = inner
+                .state
+                .unarchive(params.pane, params.shell, unix_millis(SystemTime::now()))?
+                .clone();
+            if !params.shell && !action.is_shell() {
+                inner.state.preserve_auto_name(params.pane);
+            }
+            inner.runtimes.insert(params.pane, runtime);
+            info
+        };
+
+        self.save_session();
         self.emit(
             events::PANE_UPDATED,
             json!({ "pane": info.id, "info": info }),
@@ -420,14 +587,7 @@ impl Server {
     /// Writes to a pane off the async runtime: a child that stops reading its
     /// input must not stall the server.
     async fn write_to_pane(&self, id: PaneId, bytes: Vec<u8>) -> Result<()> {
-        let writer = {
-            let inner = self.inner.lock().unwrap();
-            inner
-                .runtimes
-                .get(&id)
-                .ok_or_else(|| no_such_pane(id))?
-                .writer()
-        };
+        let writer = self.inner.lock().unwrap().runtime(id)?.writer();
         tokio::task::spawn_blocking(move || {
             let mut writer = writer.lock().unwrap();
             writer.write_all(&bytes)?;
@@ -439,21 +599,86 @@ impl Server {
 
     /// Removes panes whose process has exited.
     fn reap_exited(&self) {
-        let exited: Vec<(PaneId, u32)> = {
+        let (exited, runtimes): (Vec<(PaneId, u32)>, Vec<PaneRuntime>) = {
             let mut inner = self.inner.lock().unwrap();
             let exited: Vec<_> = inner
                 .runtimes
                 .iter_mut()
                 .filter_map(|(id, runtime)| runtime.try_exit_code().map(|code| (*id, code)))
                 .collect();
+            let mut runtimes = Vec::with_capacity(exited.len());
             for (id, _) in &exited {
                 inner.state.remove(*id);
-                inner.runtimes.remove(id);
+                if let Some(runtime) = inner.runtimes.remove(id) {
+                    runtimes.push(runtime);
+                }
             }
-            exited
+            (exited, runtimes)
         };
+        drop(runtimes);
         for (id, code) in exited {
             self.emit(events::PANE_EXITED, json!({ "pane": id, "code": code }));
+        }
+    }
+
+    /// Observes one runtime's foreground process group, resumable agent
+    /// metadata, window title, and optionally its current detection status.
+    fn observe_runtime(
+        &self,
+        probe: &RuntimeProbe,
+        groups: &HashMap<i32, process::ProcessGroup>,
+        lookup_session: bool,
+        detect_status: bool,
+    ) -> RuntimeObservation {
+        let group = probe.pgid.and_then(|pgid| groups.get(&pgid));
+        let manifest = group.and_then(|group| {
+            self.detectors
+                .identify(group.names.iter().map(String::as_str))
+        });
+        let resumable = manifest.and_then(|m| ResumableAgent::from_manifest_id(&m.id));
+        let pids = group.map_or(&[][..], |group| &group.pids);
+        let obs = resumable
+            .map(|resumable| resumable.observe(pids, lookup_session, probe.known_session.as_ref()));
+        let has_live_session = match &obs {
+            Some(obs) if obs.refreshed => matches!(obs.session, LiveSession::Active(_)),
+            Some(_) => probe.known_session.is_some(),
+            None => false,
+        };
+        let obs = obs.unwrap_or_default();
+        let detection = if detect_status {
+            match manifest {
+                Some(manifest) => match obs.status {
+                    Some(state) => Detection {
+                        state,
+                        rule: (state != AgentState::Idle).then(|| "plugin".into()),
+                    },
+                    None => {
+                        let (title, lines) = probe.terminal.detection_snapshot();
+                        manifest.detect(&Snapshot {
+                            title: &title,
+                            lines: &lines,
+                        })
+                    }
+                },
+                None => Detection {
+                    state: AgentState::Unknown,
+                    rule: None,
+                },
+            }
+        } else {
+            Detection {
+                state: AgentState::Unknown,
+                rule: None,
+            }
+        };
+        let agent = manifest.map(|m| m.id.clone());
+        let title = obs.title.clone().unwrap_or_else(|| probe.terminal.title());
+        RuntimeObservation {
+            agent,
+            obs,
+            detection,
+            title,
+            has_live_session,
         }
     }
 
@@ -469,7 +694,7 @@ impl Server {
         live_in: &mut HashMap<PaneId, i32>,
         force: bool,
     ) {
-        let candidates: Vec<_> = {
+        let candidates: Vec<RuntimeProbe> = {
             let inner = self.inner.lock().unwrap();
             inner
                 .runtimes
@@ -482,16 +707,16 @@ impl Server {
                         .state
                         .get(*id)
                         .and_then(|pane| pane.agent_session.clone());
-                    (
-                        *id,
-                        Arc::clone(&runtime.terminal),
-                        runtime.foreground_pgid(),
+                    RuntimeProbe {
+                        id: *id,
+                        terminal: Arc::clone(&runtime.terminal),
+                        pgid: runtime.foreground_pgid(),
                         known_session,
-                        runtime
+                        live_cwd: runtime
                             .pid()
                             .and_then(pane::live_cwd)
                             .map(|cwd| cwd.display().to_string()),
-                    )
+                    }
                 })
                 .collect()
         };
@@ -500,83 +725,65 @@ impl Server {
         }
 
         let groups = process::process_groups();
-        for (id, terminal, pgid, known_session, live_cwd) in candidates {
-            last_seq.insert(id, terminal.output_seq());
-            let group = pgid.and_then(|pgid| groups.get(&pgid));
-            let manifest = group.and_then(|group| {
-                self.detectors
-                    .identify(group.names.iter().map(String::as_str))
-            });
-            let resumable = manifest.and_then(|m| ResumableAgent::from_manifest_id(&m.id));
-            let confirmed =
-                known_session.is_some() && pgid.is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
+        for probe in candidates {
+            let id = probe.id;
+            let seq = probe.terminal.output_seq();
+            let confirmed = probe.known_session.is_some()
+                && probe
+                    .pgid
+                    .is_some_and(|pgid| live_in.get(&id) == Some(&pgid));
             let lookup = force || !confirmed;
-            let pids = group.map_or(&[][..], |group| &group.pids);
-            let obs =
-                resumable.map(|resumable| resumable.observe(pids, lookup, known_session.as_ref()));
-            let live = match &obs {
-                Some(obs) if obs.refreshed => match &obs.session {
-                    LiveSession::Active(id) => Some(id),
-                    LiveSession::None | LiveSession::Unknown => None,
-                },
-                Some(_) => known_session.as_ref(),
-                None => None,
-            };
-            match (live, pgid) {
-                (Some(_), Some(pgid)) => live_in.insert(id, pgid),
-                _ => live_in.remove(&id),
-            };
-            let obs = obs.unwrap_or_default();
-            let detection = match manifest {
-                Some(manifest) => match obs.status {
-                    Some(state) => Detection {
-                        state,
-                        rule: (state != AgentState::Idle).then(|| "plugin".into()),
-                    },
-                    None => {
-                        let (title, lines) = terminal.detection_snapshot();
-                        manifest.detect(&Snapshot {
-                            title: &title,
-                            lines: &lines,
-                        })
-                    }
-                },
-                None => Detection {
-                    state: AgentState::Unknown,
-                    rule: None,
-                },
-            };
-            let agent = manifest.map(|m| m.id.clone());
-            let title = obs.title.unwrap_or_else(|| terminal.title());
+            let observed = self.observe_runtime(&probe, &groups, lookup, true);
 
-            let (status_changed, updated) = {
+            let (same_runtime, status_changed, updated) = {
                 let mut inner = self.inner.lock().unwrap();
-                let status_changed = inner.state.apply_detection(
-                    id,
-                    agent.clone(),
-                    detection.clone(),
-                    unix_millis(SystemTime::now()),
-                );
-                let resume_changed = if let Some(owner) = agent.clone() {
-                    inner
-                        .state
-                        .set_agent_resume(id, owner, obs.session, obs.args)
+                if !inner
+                    .runtimes
+                    .get(&id)
+                    .is_some_and(|rt| Arc::ptr_eq(&rt.terminal, &probe.terminal))
+                {
+                    (false, false, None)
                 } else {
-                    false
-                };
-                if let Some(cwd) = live_cwd {
-                    inner.state.set_cwd(id, cwd);
+                    let status_changed = inner.state.apply_detection(
+                        id,
+                        observed.agent.clone(),
+                        observed.detection.clone(),
+                        unix_millis(SystemTime::now()),
+                    );
+                    let resume_changed = if let Some(owner) = observed.agent.clone() {
+                        inner.state.set_agent_resume(
+                            id,
+                            owner,
+                            observed.obs.session,
+                            observed.obs.args,
+                        )
+                    } else {
+                        false
+                    };
+                    if let Some(cwd) = probe.live_cwd {
+                        inner.state.set_cwd(id, cwd);
+                    }
+                    let renamed = inner.state.refresh_auto_name(id, &observed.title);
+                    let updated = (renamed || resume_changed)
+                        .then(|| inner.state.get(id).cloned())
+                        .flatten();
+                    (true, status_changed, updated)
                 }
-                let renamed = inner.state.refresh_auto_name(id, &title);
-                let updated = (renamed || resume_changed)
-                    .then(|| inner.state.get(id).cloned())
-                    .flatten();
-                (status_changed, updated)
+            };
+            if !same_runtime {
+                last_seq.remove(&id);
+                live_in.remove(&id);
+                continue;
+            }
+            last_seq.insert(id, seq);
+            match (observed.has_live_session, probe.pgid) {
+                (true, Some(pgid)) => live_in.insert(id, pgid),
+                _ => live_in.remove(&id),
             };
             if status_changed {
                 self.emit(
                     events::PANE_AGENT_STATUS_CHANGED,
-                    json!({ "pane": id, "agent": agent, "status": detection.state }),
+                    json!({ "pane": id, "agent": observed.agent, "status": observed.detection.state }),
                 );
             }
             if let Some(info) = updated {
@@ -610,6 +817,7 @@ impl Server {
     /// Writes the current session to disk. Failures are logged, not fatal:
     /// losing the save is better than crashing a running server over it.
     fn save_session(&self) {
+        let _guard = self.save_lock.lock().unwrap();
         let saved = self.snapshot();
         if let Err(err) = session::save(saved.folders, saved.panes, &paths::session_path()) {
             eprintln!("aterm: failed to save session: {err}");
@@ -636,29 +844,30 @@ impl Server {
         }
 
         for pane in saved.panes {
-            let cwd = PathBuf::from(&pane.cwd);
-            let cwd = if cwd.is_dir() {
-                cwd
-            } else {
-                std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
-            };
-            let resumable = pane
-                .agent
-                .as_deref()
-                .and_then(ResumableAgent::from_manifest_id);
-            let restore_line = resumable.map(|agent| {
-                agent.restore_command(
-                    pane.agent_session.as_ref(),
-                    &pane.command,
-                    pane.agent_args.as_deref(),
-                    &cwd,
-                )
-            });
-
+            let folder = pane.folder.and_then(|old| folder_ids.get(&old).copied());
             let id = inner.state.allocate_id();
+
+            if pane.state == PaneState::Archived {
+                let resume_command =
+                    Some(ResumeAction::for_pane(&pane, Path::new(&pane.cwd)).display_command());
+                let info = PaneInfo {
+                    id,
+                    folder,
+                    status: AgentState::Unknown,
+                    status_since: unix_millis(SystemTime::now()),
+                    rule: None,
+                    resume_command,
+                    ..pane
+                };
+                inner.state.insert(info);
+                continue;
+            }
+
+            let cwd = resolve_cwd(&pane.cwd);
+            let action = ResumeAction::for_pane(&pane, &cwd);
             let runtime = match PaneRuntime::spawn(SpawnSpec {
                 id,
-                mode: restore_spawn_mode(&pane.command, restore_line.as_deref()),
+                mode: spawn_mode(&action),
                 cwd: &cwd,
                 rows: pane.rows,
                 cols: pane.cols,
@@ -671,7 +880,6 @@ impl Server {
                 }
             };
 
-            let folder = pane.folder.and_then(|old| folder_ids.get(&old).copied());
             let info = PaneInfo {
                 id,
                 name: pane.name,
@@ -685,11 +893,15 @@ impl Server {
                 status_since: unix_millis(SystemTime::now()),
                 rule: None,
                 folder,
-                archived: pane.archived,
+                state: pane.state,
                 agent_session: None,
                 agent_args: None,
+                resume_command: None,
             };
             inner.state.insert(info);
+            if !action.is_shell() {
+                inner.state.preserve_auto_name(id);
+            }
             if let Some(agent) = pane.agent {
                 let session = pane
                     .agent_session
@@ -703,13 +915,20 @@ impl Server {
     }
 }
 
-fn restore_spawn_mode<'a>(pane_command: &'a str, restore_line: Option<&'a str>) -> SpawnMode<'a> {
-    let from_shell = pane_command == "shell";
-    match (restore_line, from_shell) {
-        (Some(line), true) => SpawnMode::CommandThenShell(line),
-        (Some(line), false) => SpawnMode::Command(line),
-        (None, true) => SpawnMode::Shell,
-        (None, false) => SpawnMode::Command(pane_command),
+fn resolve_cwd(raw: &str) -> PathBuf {
+    let cwd = PathBuf::from(raw);
+    if cwd.is_dir() {
+        cwd
+    } else {
+        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+    }
+}
+
+fn spawn_mode(action: &ResumeAction) -> SpawnMode<'_> {
+    match action {
+        ResumeAction::Shell => SpawnMode::Shell,
+        ResumeAction::Command(line) => SpawnMode::Command(line),
+        ResumeAction::CommandThenShell(line) => SpawnMode::CommandThenShell(line),
     }
 }
 
@@ -834,7 +1053,7 @@ async fn forward_events(
     }
 }
 
-async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value> {
+async fn dispatch(server: &Arc<Server>, method: &str, params: Value) -> Result<Value> {
     match method {
         methods::SERVER_PING => Ok(json!({ "version": env!("CARGO_PKG_VERSION") })),
         methods::SERVER_STOP => {
@@ -891,7 +1110,24 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
         }
         methods::PANE_RESIZE => Ok(json!(server.resize_pane(parse(params)?)?)),
         methods::PANE_RENAME => Ok(json!(server.rename_pane(parse(params)?)?)),
-        methods::PANE_SET_ARCHIVED => Ok(json!(server.set_pane_archived(parse(params)?)?)),
+        methods::PANE_SET_SEEN => {
+            let p: SetSeenParams = parse(params)?;
+            let server = Arc::clone(server);
+            let info = tokio::task::spawn_blocking(move || server.set_pane_seen(p)).await??;
+            Ok(json!(info))
+        }
+        methods::PANE_ARCHIVE => {
+            let p: PaneParams = parse(params)?;
+            let server = Arc::clone(server);
+            let info = tokio::task::spawn_blocking(move || server.archive_pane(p.pane)).await??;
+            Ok(json!(info))
+        }
+        methods::PANE_UNARCHIVE => {
+            let p: UnarchivePaneParams = parse(params)?;
+            let server = Arc::clone(server);
+            let info = tokio::task::spawn_blocking(move || server.unarchive_pane(p)).await??;
+            Ok(json!(info))
+        }
         methods::PANE_MOVE => server.move_pane(parse(params)?),
         methods::FOLDER_LIST => Ok(json!(server.inner.lock().unwrap().state.folders())),
         methods::FOLDER_CREATE => Ok(json!(server.create_folder(parse(params)?)?)),
@@ -904,7 +1140,8 @@ async fn dispatch(server: &Server, method: &str, params: Value) -> Result<Value>
         }
         methods::PANE_CLOSE => {
             let p: PaneParams = parse(params)?;
-            server.close_pane(p.pane)?;
+            let server = Arc::clone(server);
+            tokio::task::spawn_blocking(move || server.close_pane(p.pane)).await??;
             Ok(json!({}))
         }
         _ => bail!("unknown method {method:?}"),
@@ -915,6 +1152,9 @@ async fn wait_for_status(server: Arc<Server>, params: WaitParams) -> Result<Valu
     // Subscribe before checking, so a change between the two can't be missed.
     let mut events = server.events.subscribe();
     let current = server.pane_info(params.pane)?;
+    if current.state == PaneState::Archived {
+        return Err(pane_is_archived(params.pane));
+    }
     if current.status == params.status {
         return Ok(json!(current));
     }
@@ -926,7 +1166,16 @@ async fn wait_for_status(server: Arc<Server>, params: WaitParams) -> Result<Valu
             match events.recv().await {
                 Ok(event) if event.data["pane"] == pane => match event.event.as_str() {
                     events::PANE_AGENT_STATUS_CHANGED if event.data["status"] == status => {
-                        return server.pane_info(params.pane).map(|info| json!(info));
+                        let info = server.pane_info(params.pane)?;
+                        if info.state == PaneState::Archived {
+                            return Err(pane_is_archived(params.pane));
+                        }
+                        return Ok(json!(info));
+                    }
+                    events::PANE_UPDATED => {
+                        if server.pane_info(params.pane)?.state == PaneState::Archived {
+                            return Err(pane_is_archived(params.pane));
+                        }
                     }
                     events::PANE_EXITED | events::PANE_CLOSED => {
                         bail!("pane {} went away while waiting", params.pane)
@@ -936,6 +1185,9 @@ async fn wait_for_status(server: Arc<Server>, params: WaitParams) -> Result<Valu
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     let info = server.pane_info(params.pane)?;
+                    if info.state == PaneState::Archived {
+                        return Err(pane_is_archived(params.pane));
+                    }
                     if info.status == params.status {
                         return Ok(json!(info));
                     }
@@ -987,10 +1239,6 @@ fn error_response(id: u64, err: anyhow::Error) -> ServerMessage {
     })
 }
 
-fn no_such_pane(id: PaneId) -> anyhow::Error {
-    anyhow!("no such pane: {id}")
-}
-
 /// The last `count` lines of `text`, ignoring trailing blank lines.
 fn last_lines(text: &str, count: Option<usize>) -> String {
     let Some(count) = count else {
@@ -1013,17 +1261,19 @@ mod tests {
 
     #[test]
     fn restore_returns_shell_launched_panes_to_their_shell() {
-        let agent = Some("claude --continue");
+        let shell_agent = ResumeAction::CommandThenShell("claude --continue".into());
         assert_eq!(
-            restore_spawn_mode("shell", agent),
+            spawn_mode(&shell_agent),
             SpawnMode::CommandThenShell("claude --continue")
         );
+        let direct_agent = ResumeAction::Command("claude --continue".into());
         assert_eq!(
-            restore_spawn_mode("claude --model x", agent),
+            spawn_mode(&direct_agent),
             SpawnMode::Command("claude --continue")
         );
-        assert_eq!(restore_spawn_mode("shell", None), SpawnMode::Shell);
-        assert_eq!(restore_spawn_mode("htop", None), SpawnMode::Command("htop"));
+        assert_eq!(spawn_mode(&ResumeAction::Shell), SpawnMode::Shell);
+        let direct = ResumeAction::Command("htop".into());
+        assert_eq!(spawn_mode(&direct), SpawnMode::Command("htop"));
     }
 
     #[test]

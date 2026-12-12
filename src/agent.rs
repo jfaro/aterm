@@ -11,6 +11,7 @@ use crate::claude;
 use crate::detect::AgentState;
 use crate::opencode;
 use crate::paths;
+use crate::protocol::PaneInfo;
 
 /// Result of querying a running agent for its active conversation.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -198,12 +199,143 @@ impl ResumableAgent {
     }
 }
 
+/// Command or shell launched when restoring or unarchiving a pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResumeAction {
+    /// Launches an interactive shell (`$SHELL`).
+    Shell,
+
+    /// Runs a command line directly via `$SHELL -c`.
+    Command(String),
+
+    /// Runs a command line via `$SHELL -c`, then hands off to `$SHELL`.
+    CommandThenShell(String),
+}
+
+impl ResumeAction {
+    /// Derives the resume action for `pane` in `cwd`.
+    pub fn for_pane(pane: &PaneInfo, cwd: &Path) -> Self {
+        let resumable = pane
+            .agent
+            .as_deref()
+            .and_then(ResumableAgent::from_manifest_id);
+        let from_shell = pane.command == "shell";
+        match (resumable, from_shell) {
+            (Some(agent), _) => {
+                let cmd = agent.restore_command(
+                    pane.agent_session.as_ref(),
+                    &pane.command,
+                    pane.agent_args.as_deref(),
+                    cwd,
+                );
+                if from_shell {
+                    Self::CommandThenShell(cmd)
+                } else {
+                    Self::Command(cmd)
+                }
+            }
+            (None, true) => Self::Shell,
+            (None, false) => Self::Command(pane.command.clone()),
+        }
+    }
+
+    /// True when resuming `pane` opens a plain interactive shell without
+    /// running any command or resumable agent.
+    pub fn is_plain_shell(pane: &PaneInfo) -> bool {
+        pane.command == "shell"
+            && pane
+                .agent
+                .as_deref()
+                .and_then(ResumableAgent::from_manifest_id)
+                .is_none()
+    }
+
+    /// True when resuming opens a plain interactive shell rather than a command.
+    pub fn is_shell(&self) -> bool {
+        matches!(self, Self::Shell)
+    }
+
+    /// Single-line command describing what this action launches.
+    pub fn display_command(&self) -> String {
+        let shell = std::env::var("SHELL").ok();
+        self.display_command_with_shell(shell.as_deref())
+    }
+
+    fn display_command_with_shell(&self, shell: Option<&str>) -> String {
+        match self {
+            Self::Command(line) | Self::CommandThenShell(line) => line.clone(),
+            Self::Shell => shell
+                .and_then(|s| Path::new(s).file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sh")
+                .to_owned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::PaneState;
 
     const A: &str = "11111111-2222-4333-8444-555555555555";
     const OPENCODE: &str = "ses_da31779aeffeoahL7CeyadTFj8";
+
+    fn sample_pane(agent: Option<&str>, command: &str) -> PaneInfo {
+        PaneInfo {
+            id: 1,
+            name: "p".into(),
+            auto_named: true,
+            command: command.into(),
+            cwd: "/work/repo".into(),
+            rows: 24,
+            cols: 80,
+            agent: agent.map(str::to_owned),
+            status: AgentState::Unknown,
+            status_since: 0,
+            rule: None,
+            folder: None,
+            state: PaneState::Archived,
+            agent_session: None,
+            agent_args: None,
+            resume_command: None,
+        }
+    }
+
+    #[test]
+    fn resume_action_matches_agent_direct_command_and_shell_panes() {
+        let cwd = Path::new("/nonexistent");
+        let mut oc = sample_pane(Some("opencode"), "shell");
+        oc.agent_session = Some(SessionId::try_from(OPENCODE.to_owned()).unwrap());
+        oc.agent_args = Some(vec!["--auto".into()]);
+        let action = ResumeAction::for_pane(&oc, cwd);
+        assert_eq!(
+            action,
+            ResumeAction::CommandThenShell(format!("opencode -s {OPENCODE} --auto"))
+        );
+        assert!(!action.is_shell());
+        assert_eq!(
+            action.display_command(),
+            format!("opencode -s {OPENCODE} --auto")
+        );
+
+        let direct = sample_pane(None, "htop");
+        let action = ResumeAction::for_pane(&direct, cwd);
+        assert_eq!(action, ResumeAction::Command("htop".into()));
+        assert!(!action.is_shell());
+        assert_eq!(action.display_command(), "htop");
+
+        let shell = sample_pane(None, "shell");
+        let action = ResumeAction::for_pane(&shell, cwd);
+        assert_eq!(action, ResumeAction::Shell);
+        assert!(action.is_shell());
+        assert_eq!(
+            action.display_command_with_shell(Some("/opt/homebrew/bin/fish")),
+            "fish"
+        );
+        assert_eq!(action.display_command_with_shell(None), "sh");
+    }
 
     #[test]
     fn session_id_must_be_a_uuid_or_an_opencode_id() {

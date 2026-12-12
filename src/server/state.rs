@@ -1,6 +1,7 @@
 //! Pure server state: no PTYs, threads or I/O, so it is trivially testable.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Result;
@@ -14,6 +15,7 @@ use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
+use crate::protocol::PaneState;
 
 /// Every pane id is in exactly one group: `ungrouped`, or the `panes` of the
 /// folder its [`PaneInfo::folder`] names.
@@ -25,11 +27,15 @@ pub struct AppState {
     /// The most recently allocated folder id.
     last_folder_id: FolderId,
 
-    /// Every live pane, keyed by id.
+    /// Every pane (live or archived), keyed by id.
     panes: BTreeMap<PaneId, PaneInfo>,
 
     /// Manifest id of the agent that owns each pane's `agent_session`.
     session_owners: BTreeMap<PaneId, String>,
+
+    /// Auto-named panes whose restored or unarchived title is kept until a
+    /// non-empty window/agent title arrives.
+    preserved_auto_names: BTreeSet<PaneId>,
 
     /// Top-level panes in sidebar order, shown before every folder.
     ungrouped: Vec<PaneId>,
@@ -70,6 +76,7 @@ impl AppState {
     pub fn remove(&mut self, id: PaneId) -> Option<PaneInfo> {
         let removed = self.panes.remove(&id)?;
         self.session_owners.remove(&id);
+        self.preserved_auto_names.remove(&id);
         if let Some(group) = self.group_mut(removed.folder) {
             group.retain(|&other| other != id);
         }
@@ -215,6 +222,7 @@ impl AppState {
     /// [`auto_label`] using the pane's current window `title`.
     pub fn rename(&mut self, id: PaneId, name: Option<String>, title: &str) -> Option<&PaneInfo> {
         let pane = self.panes.get_mut(&id)?;
+        self.preserved_auto_names.remove(&id);
         match name {
             Some(name) => {
                 pane.name = name;
@@ -228,12 +236,30 @@ impl AppState {
         Some(pane)
     }
 
+    /// Keeps an `auto_named` pane's current `name` until a non-empty title
+    /// arrives, avoiding a flash to `shell` while a resumed agent starts up.
+    pub fn preserve_auto_name(&mut self, id: PaneId) {
+        if self
+            .panes
+            .get(&id)
+            .is_some_and(|pane| pane.auto_named && !pane.name.is_empty())
+        {
+            self.preserved_auto_names.insert(id);
+        }
+    }
+
     /// Re-derives an auto-named pane's name from its window `title`. Returns
     /// true when the name changed, i.e. when observers should be notified.
     pub fn refresh_auto_name(&mut self, id: PaneId, title: &str) -> bool {
         let Some(pane) = self.panes.get_mut(&id).filter(|pane| pane.auto_named) else {
             return false;
         };
+        if self.preserved_auto_names.contains(&id) {
+            if clean_title(title).is_empty() {
+                return false;
+            }
+            self.preserved_auto_names.remove(&id);
+        }
         let label = auto_label(title, pane.agent.as_deref(), &pane.command, &pane.cwd);
         if pane.name == label {
             return false;
@@ -250,10 +276,73 @@ impl AppState {
         true
     }
 
-    pub fn set_archived(&mut self, id: PaneId, archived: bool) -> Option<&PaneInfo> {
-        let pane = self.panes.get_mut(&id)?;
-        pane.archived = archived;
-        Some(pane)
+    /// Marks a live pane as `Seen` or `Active`. Fails without mutating state
+    /// if the pane is `Archived`.
+    pub fn set_seen(&mut self, id: PaneId, seen: bool) -> Result<&PaneInfo> {
+        let pane = self.panes.get_mut(&id).ok_or_else(|| no_such_pane(id))?;
+        if pane.state == PaneState::Archived {
+            return Err(pane_is_archived(id));
+        }
+        pane.state = if seen {
+            PaneState::Seen
+        } else {
+            PaneState::Active
+        };
+        Ok(pane)
+    }
+
+    /// Transitions a pane to `Archived`, resetting live `status`/`rule` while
+    /// preserving all resume metadata and promoting `session_owners` into
+    /// `pane.agent`. Idempotent if already archived.
+    pub fn archive(&mut self, id: PaneId, now_ms: u64) -> Result<&mut PaneInfo> {
+        let owner = self.session_owners.get(&id).cloned();
+        let pane = self.panes.get_mut(&id).ok_or_else(|| no_such_pane(id))?;
+        if pane.state == PaneState::Archived {
+            return Ok(pane);
+        }
+        if let Some(owner) = owner.as_deref() {
+            promote_session_owner(pane, owner);
+        }
+        pane.state = PaneState::Archived;
+        pane.status = AgentState::Unknown;
+        pane.rule = None;
+        pane.status_since = now_ms;
+        Ok(pane)
+    }
+
+    /// Transitions an `Archived` pane back to `Active`. When `shell` is true,
+    /// clears agent metadata so the pane becomes a plain shell; otherwise keeps
+    /// resume metadata.
+    pub fn unarchive(&mut self, id: PaneId, shell: bool, now_ms: u64) -> Result<&PaneInfo> {
+        let Self {
+            panes,
+            session_owners,
+            preserved_auto_names,
+            ..
+        } = self;
+        let pane = panes.get_mut(&id).ok_or_else(|| no_such_pane(id))?;
+        if pane.state != PaneState::Archived {
+            bail!("pane {id} is not archived");
+        }
+        pane.state = PaneState::Active;
+        pane.status = AgentState::Unknown;
+        pane.rule = None;
+        pane.status_since = now_ms;
+        pane.resume_command = None;
+        preserved_auto_names.remove(&id);
+        if shell {
+            pane.agent = None;
+            pane.agent_session = None;
+            pane.agent_args = None;
+            pane.command = "shell".into();
+            if pane.auto_named {
+                pane.name = program_name(&pane.command);
+            }
+            session_owners.remove(&id);
+        } else if let Some(agent) = pane.agent.take() {
+            session_owners.insert(id, agent);
+        }
+        Ok(pane)
     }
 
     /// Every pane in sidebar order, as written to the session file. A direct
@@ -262,15 +351,11 @@ impl AppState {
     /// a saved conversation to resume.
     pub fn list_for_save(&self) -> Vec<PaneInfo> {
         let mut panes = self.list();
-        for pane in panes.iter_mut().filter(|pane| pane.agent.is_none()) {
-            let Some(owner) = self.session_owners.get(&pane.id) else {
-                continue;
-            };
-            let is_direct_owner =
-                command_program_basename(&pane.command).as_deref() == Some(owner.as_str());
-            if is_direct_owner || (pane.command == "shell" && pane.agent_session.is_some()) {
-                pane.agent = Some(owner.clone());
+        for pane in panes.iter_mut() {
+            if let Some(owner) = self.session_owners.get(&pane.id) {
+                promote_session_owner(pane, owner);
             }
+            pane.resume_command = None;
         }
         panes
     }
@@ -288,6 +373,7 @@ impl AppState {
         session: LiveSession,
         args: Option<Vec<String>>,
     ) -> bool {
+        let cleared = self.clear_session_if_agent_changed(id, Some(&agent));
         let Some(pane) = self.panes.get_mut(&id) else {
             return false;
         };
@@ -303,6 +389,7 @@ impl AppState {
             LiveSession::None => pane.agent_session.take().is_some(),
             LiveSession::Unknown => false,
         };
+        changed |= cleared;
         if args.is_some() && pane.agent_args != args {
             pane.agent_args = args;
             changed = true;
@@ -311,9 +398,9 @@ impl AppState {
         changed
     }
 
-    fn clear_session_if_agent_changed(&mut self, id: PaneId, next_agent: Option<&str>) {
+    fn clear_session_if_agent_changed(&mut self, id: PaneId, next_agent: Option<&str>) -> bool {
         let Some(next) = next_agent else {
-            return;
+            return false;
         };
         if self
             .session_owners
@@ -322,10 +409,13 @@ impl AppState {
         {
             self.session_owners.remove(&id);
             if let Some(pane) = self.panes.get_mut(&id) {
+                let had_resume = pane.agent_session.is_some() || pane.agent_args.is_some();
                 pane.agent_session = None;
                 pane.agent_args = None;
+                return had_resume;
             }
         }
+        false
     }
 
     /// Records a detection result observed at `now_ms`. Returns true when the
@@ -337,6 +427,13 @@ impl AppState {
         detection: Detection,
         now_ms: u64,
     ) -> bool {
+        if self
+            .panes
+            .get(&id)
+            .is_none_or(|pane| pane.state == PaneState::Archived)
+        {
+            return false;
+        }
         self.clear_session_if_agent_changed(id, agent.as_deref());
         let Some(pane) = self.panes.get_mut(&id) else {
             return false;
@@ -346,17 +443,36 @@ impl AppState {
             pane.status_since = now_ms;
         }
         // Coming from `Unknown` is the agent being detected (e.g. on restore),
-        // not new work, so only a known agent picking up work unarchives.
-        if detection.state == AgentState::Working
+        // not new work, so only a known agent picking up work clears `Seen`.
+        if pane.state == PaneState::Seen
+            && detection.state == AgentState::Working
             && matches!(pane.status, AgentState::Idle | AgentState::Blocked)
         {
-            pane.archived = false;
+            pane.state = PaneState::Active;
         }
         pane.agent = agent;
         pane.status = detection.state;
         pane.rule = detection.rule;
         changed
     }
+}
+
+fn promote_session_owner(pane: &mut PaneInfo, owner: &str) {
+    if pane.agent.is_some() {
+        return;
+    }
+    let is_direct_owner = command_program_basename(&pane.command).as_deref() == Some(owner);
+    if is_direct_owner || (pane.command == "shell" && pane.agent_session.is_some()) {
+        pane.agent = Some(owner.to_owned());
+    }
+}
+
+pub fn no_such_pane(id: PaneId) -> anyhow::Error {
+    anyhow!("no such pane: {id}")
+}
+
+pub fn pane_is_archived(id: PaneId) -> anyhow::Error {
+    anyhow!("pane {id} is archived")
 }
 
 pub fn no_such_folder(id: FolderId) -> anyhow::Error {
@@ -441,9 +557,10 @@ mod tests {
             status_since: 0,
             rule: None,
             folder: None,
-            archived: false,
+            state: PaneState::Active,
             agent_session: None,
             agent_args: None,
+            resume_command: None,
         }
     }
 
@@ -687,7 +804,88 @@ mod tests {
     }
 
     #[test]
-    fn archived_survives_idling_and_clears_when_work_resumes() {
+    fn state_transition_matrix_enforces_seen_and_archive_rules() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(pane(id));
+
+        assert_eq!(state.get(id).unwrap().state, PaneState::Active);
+
+        // Active <-> Seen.
+        assert_eq!(state.set_seen(id, true).unwrap().state, PaneState::Seen);
+        assert_eq!(state.set_seen(id, false).unwrap().state, PaneState::Active);
+
+        // Active -> Archived -> Active.
+        assert_eq!(state.archive(id, 10).unwrap().state, PaneState::Archived);
+        assert_eq!(
+            state.unarchive(id, false, 20).unwrap().state,
+            PaneState::Active
+        );
+
+        // Seen -> Archived -> Active (never wakes into Seen).
+        assert_eq!(state.set_seen(id, true).unwrap().state, PaneState::Seen);
+        assert_eq!(state.archive(id, 30).unwrap().state, PaneState::Archived);
+        assert_eq!(
+            state.unarchive(id, false, 40).unwrap().state,
+            PaneState::Active
+        );
+
+        // set_seen on Archived fails cleanly without mutating state.
+        assert_eq!(state.archive(id, 50).unwrap().state, PaneState::Archived);
+        assert!(state.set_seen(id, true).is_err());
+        assert!(state.set_seen(id, false).is_err());
+        assert_eq!(state.get(id).unwrap().state, PaneState::Archived);
+
+        // Missing pane errors cleanly.
+        assert!(state.set_seen(999, true).is_err());
+        assert!(state.archive(999, 60).is_err());
+        assert!(state.unarchive(999, false, 60).is_err());
+    }
+
+    #[test]
+    fn archiving_resets_status_preserves_metadata_and_promotes_session_owner() {
+        let mut state = AppState::default();
+        let folder = state.create_folder("work").unwrap();
+        let id = state.allocate_id();
+        let session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
+        let args = vec!["--auto".to_owned(), "--standalone".to_owned()];
+
+        state.insert(PaneInfo {
+            name: "Fix auth".into(),
+            auto_named: true,
+            command: "shell".into(),
+            cwd: "/work/aterm".into(),
+            folder: Some(folder.id),
+            ..pane(id)
+        });
+        state.apply_detection(id, Some("opencode".into()), detection(AgentState::Idle), 10);
+        state.set_agent_resume(
+            id,
+            "opencode".into(),
+            LiveSession::Active(session.clone()),
+            Some(args.clone()),
+        );
+        // Even if the agent momentarily went undetected before archiving,
+        // archiving promotes `session_owners` back into `pane.agent`.
+        state.apply_detection(id, None, detection(AgentState::Unknown), 20);
+        assert_eq!(state.get(id).unwrap().agent, None);
+
+        let archived = state.archive(id, 30).unwrap().clone();
+        assert_eq!(archived.state, PaneState::Archived);
+        assert_eq!(archived.status, AgentState::Unknown);
+        assert_eq!(archived.rule, None);
+        assert_eq!(archived.status_since, 30);
+        assert_eq!(archived.name, "Fix auth");
+        assert!(archived.auto_named);
+        assert_eq!(archived.agent.as_deref(), Some("opencode"));
+        assert_eq!(archived.agent_session, Some(session));
+        assert_eq!(archived.agent_args, Some(args));
+        assert_eq!(archived.cwd, "/work/aterm");
+        assert_eq!(archived.folder, Some(folder.id));
+    }
+
+    #[test]
+    fn seen_survives_restore_detection_and_clears_when_work_resumes() {
         let mut state = AppState::default();
         let id = state.allocate_id();
         state.insert(pane(id));
@@ -697,15 +895,75 @@ mod tests {
                 rule: None,
             };
             state.apply_detection(id, Some("claude".into()), detection, 0);
-            state.get(id).unwrap().archived
+            state.get(id).unwrap().state
         };
 
-        assert!(state.set_archived(id, true).unwrap().archived);
-        // Detecting the agent for the first time (e.g. after a restore) keeps it archived.
-        assert!(detect(&mut state, AgentState::Working));
-        assert!(detect(&mut state, AgentState::Idle));
-        assert!(detect(&mut state, AgentState::Blocked));
-        assert!(!detect(&mut state, AgentState::Working));
+        assert_eq!(state.set_seen(id, true).unwrap().state, PaneState::Seen);
+        // Detecting the agent for the first time (e.g. after a restore) keeps it seen.
+        assert_eq!(detect(&mut state, AgentState::Working), PaneState::Seen);
+        assert_eq!(detect(&mut state, AgentState::Idle), PaneState::Seen);
+        assert_eq!(detect(&mut state, AgentState::Blocked), PaneState::Seen);
+        assert_eq!(detect(&mut state, AgentState::Working), PaneState::Active);
+
+        // Idle -> Working also clears Seen.
+        assert_eq!(detect(&mut state, AgentState::Idle), PaneState::Active);
+        assert_eq!(state.set_seen(id, true).unwrap().state, PaneState::Seen);
+        assert_eq!(detect(&mut state, AgentState::Working), PaneState::Active);
+    }
+
+    #[test]
+    fn rename_move_and_folder_delete_work_on_archived_panes() {
+        let mut state = AppState::default();
+        let f1 = state.create_folder("f1").unwrap();
+        let f2 = state.create_folder("f2").unwrap();
+        let id = state.allocate_id();
+        state.insert(PaneInfo {
+            folder: Some(f1.id),
+            ..pane(id)
+        });
+        state.archive(id, 10).unwrap();
+
+        let renamed = state.rename(id, Some("custom".into()), "").unwrap();
+        assert_eq!(renamed.name, "custom");
+        assert!(!renamed.auto_named);
+        assert_eq!(renamed.state, PaneState::Archived);
+
+        assert_eq!(
+            state.move_to(id, Some(Some(f2.id)), 0),
+            Some((Some(f2.id), 0))
+        );
+        assert_eq!(state.get(id).unwrap().folder, Some(f2.id));
+        assert_eq!(state.get(id).unwrap().state, PaneState::Archived);
+
+        assert_eq!(state.delete_folder(f2.id).unwrap(), vec![id]);
+        assert_eq!(state.get(id).unwrap().folder, None);
+        assert_eq!(state.get(id).unwrap().state, PaneState::Archived);
+    }
+
+    #[test]
+    fn preserved_auto_name_survives_empty_title_until_real_title_arrives() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(PaneInfo {
+            name: "Fix auth".into(),
+            auto_named: true,
+            command: "shell".into(),
+            ..pane(id)
+        });
+        state.preserve_auto_name(id);
+
+        // Empty or spinner-only titles must not overwrite the preserved title with "shell".
+        assert!(!state.refresh_auto_name(id, ""));
+        assert!(!state.refresh_auto_name(id, " ✳ "));
+        assert_eq!(state.get(id).unwrap().name, "Fix auth");
+
+        // Once a real title arrives, auto-naming resumes normally.
+        assert!(state.refresh_auto_name(id, "New title"));
+        assert_eq!(state.get(id).unwrap().name, "New title");
+
+        // After the real title landed, an empty title falls back normally again.
+        assert!(state.refresh_auto_name(id, ""));
+        assert_eq!(state.get(id).unwrap().name, "shell");
     }
 
     #[test]
@@ -764,5 +1022,109 @@ mod tests {
         assert!(!state.set_cwd(id, "/work/aterm".into()));
         assert!(state.refresh_auto_name(id, ""));
         assert_eq!(state.get(id).unwrap().name, "agy (aterm)");
+    }
+
+    #[test]
+    fn set_agent_resume_clears_previous_agent_session_and_args_on_switch() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(PaneInfo {
+            command: "shell".into(),
+            ..pane(id)
+        });
+        let oc_session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
+        let claude_session =
+            SessionId::try_from("11111111-2222-4333-8444-555555555555".to_owned()).unwrap();
+
+        assert!(state.set_agent_resume(
+            id,
+            "opencode".into(),
+            LiveSession::Active(oc_session),
+            Some(vec!["--auto".into()]),
+        ));
+
+        // Switching directly to claude before detect() clears opencode's session and args.
+        assert!(state.set_agent_resume(id, "claude".into(), LiveSession::Unknown, None));
+        assert_eq!(state.get(id).unwrap().agent_session, None);
+        assert_eq!(state.get(id).unwrap().agent_args, None);
+
+        // Switching with a new active session keeps the new session and drops old args.
+        assert!(state.set_agent_resume(
+            id,
+            "opencode".into(),
+            LiveSession::Active(
+                SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap()
+            ),
+            Some(vec!["--auto".into()]),
+        ));
+        assert!(state.set_agent_resume(
+            id,
+            "claude".into(),
+            LiveSession::Active(claude_session.clone()),
+            None,
+        ));
+        assert_eq!(state.get(id).unwrap().agent_session, Some(claude_session));
+        assert_eq!(state.get(id).unwrap().agent_args, None);
+    }
+
+    #[test]
+    fn apply_detection_on_archived_pane_preserves_resume_metadata() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        let session = SessionId::try_from("ses_da31779aeffeoahL7CeyadTFj8".to_owned()).unwrap();
+        let args = vec!["--auto".to_owned()];
+        state.insert(PaneInfo {
+            command: "shell".into(),
+            ..pane(id)
+        });
+        state.apply_detection(id, Some("opencode".into()), detection(AgentState::Idle), 10);
+        state.set_agent_resume(
+            id,
+            "opencode".into(),
+            LiveSession::Active(session.clone()),
+            Some(args.clone()),
+        );
+        state.archive(id, 20).unwrap();
+
+        // A stale detection naming a different agent must not clear archived resume fields.
+        assert!(!state.apply_detection(id, Some("claude".into()), detection(AgentState::Idle), 30));
+        let archived = state.get(id).unwrap();
+        assert_eq!(archived.state, PaneState::Archived);
+        assert_eq!(archived.agent.as_deref(), Some("opencode"));
+        assert_eq!(archived.agent_session, Some(session));
+        assert_eq!(archived.agent_args, Some(args));
+    }
+
+    #[test]
+    fn unarchived_plain_shell_auto_name_resets_without_preserve() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(PaneInfo {
+            name: "vim notes.md".into(),
+            auto_named: true,
+            command: "shell".into(),
+            ..pane(id)
+        });
+        state.archive(id, 10).unwrap();
+        state.unarchive(id, false, 20).unwrap();
+
+        assert!(state.refresh_auto_name(id, ""));
+        assert_eq!(state.get(id).unwrap().name, "shell");
+    }
+
+    #[test]
+    fn list_for_save_strips_derived_resume_command() {
+        let mut state = AppState::default();
+        let id = state.allocate_id();
+        state.insert(pane(id));
+        let archived = state.archive(id, 10).unwrap();
+        archived.resume_command = Some("zsh".into());
+
+        let saved = state.list_for_save();
+        assert_eq!(saved[0].resume_command, None);
+        assert_eq!(
+            state.get(id).unwrap().resume_command.as_deref(),
+            Some("zsh")
+        );
     }
 }
