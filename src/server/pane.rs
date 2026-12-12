@@ -1,5 +1,6 @@
 //! Pane runtime: the PTY, the child process and the terminal emulator fed by it.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::io::Write;
@@ -123,6 +124,10 @@ impl vt100::Callbacks for TerminalCallbacks {
             (None, None, 'n', 5) => self.replies.extend(b"\x1b[0n"),
             // Primary device attributes: claim a VT220-class terminal.
             (None, None, 'c', 0) => self.replies.extend(b"\x1b[?62;22c"),
+            // XTVERSION: terminal name and version.
+            (Some(b'>'), None, 'q', 0) => self
+                .replies
+                .extend(concat!("\x1bP>|aterm ", env!("CARGO_PKG_VERSION"), "\x1b\\").as_bytes()),
             // DEC synchronized output (mode 2026).
             (Some(b'?'), None, 'h', 2026) => self.sync_active = true,
             (Some(b'?'), None, 'l', 2026) => self.sync_active = false,
@@ -500,6 +505,10 @@ impl PaneRuntime {
         }
         command.cwd(spec.cwd);
         command.env("TERM", "xterm-256color");
+        if let Some(value) = default_force_hyperlink(std::env::var_os("FORCE_HYPERLINK").as_deref())
+        {
+            command.env("FORCE_HYPERLINK", value);
+        }
         command.env("ATERM_PANE", spec.id.to_string());
         command.env("ATERM_SOCKET", &spec.socket);
 
@@ -646,6 +655,10 @@ impl PaneRuntime {
     }
 }
 
+fn default_force_hyperlink(existing: Option<&OsStr>) -> Option<&'static str> {
+    existing.is_none().then_some("1")
+}
+
 fn is_runtime_gone(rt: &mut PaneRuntime, pgids: &[i32]) -> bool {
     if !rt.exited && rt.child.try_wait().ok().flatten().is_some() {
         rt.exited = true;
@@ -789,6 +802,7 @@ fn pump_output(mut reader: Box<dyn Read + Send>, terminal: &Terminal, writer: &P
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -796,6 +810,7 @@ mod tests {
     use super::SCROLLBACK_LINES;
     use super::SpawnMode;
     use super::Terminal;
+    use super::default_force_hyperlink;
     use crate::non_zero;
 
     /// Output covering what history views must reproduce: SGR colors (16, 256
@@ -1144,6 +1159,22 @@ mod tests {
         let replies = terminal.process(b"\x1b[3;5Hhi\x1b[6n");
         assert_eq!(replies, b"\x1b[3;7R");
         assert!(terminal.text().contains("hi"));
+    }
+
+    #[test]
+    fn answers_xtversion_queries() {
+        let terminal = Terminal::new(10, 40);
+        let expected = format!("\x1bP>|aterm {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        let replies = terminal.process(b"\x1b[>0q\x1b[>q\x1b[>1q");
+        assert_eq!(replies, format!("{expected}{expected}").into_bytes());
+    }
+
+    #[test]
+    fn default_force_hyperlink_respects_existing_env() {
+        assert_eq!(default_force_hyperlink(None), Some("1"));
+        assert_eq!(default_force_hyperlink(Some(OsStr::new("0"))), None);
+        assert_eq!(default_force_hyperlink(Some(OsStr::new("false"))), None);
+        assert_eq!(default_force_hyperlink(Some(OsStr::new(""))), None);
     }
 
     #[test]
