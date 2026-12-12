@@ -562,6 +562,11 @@ impl<'a> OpenHyperlink<'a> {
     pub fn new(link: &'a crate::Hyperlink) -> Self {
         Self { link }
     }
+
+    pub fn encoded_len(&self) -> usize {
+        // "\x1b]8;id=" (7) + id + ";" (1) + uri + "\x1b\\" (2)
+        self.link.id().len() + self.link.uri().len() + 10
+    }
 }
 
 impl BufWrite for OpenHyperlink<'_> {

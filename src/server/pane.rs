@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 use std::io::Read;
 use std::io::Write;
-use std::num::NonZeroU16;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -194,8 +193,8 @@ impl Terminal {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
             parser: Mutex::new(vt100::Parser::new_with_callbacks(
-                non_zero(rows),
-                non_zero(cols),
+                crate::non_zero(rows),
+                crate::non_zero(cols),
                 0,
                 TerminalCallbacks {
                     title: String::new(),
@@ -388,7 +387,7 @@ impl Terminal {
         self.parser
             .lock()
             .unwrap()
-            .set_size(non_zero(rows), non_zero(cols));
+            .set_size(crate::non_zero(rows), crate::non_zero(cols));
         drop(input);
         self.output_seq.fetch_add(1, Ordering::Release);
         replies
@@ -441,10 +440,6 @@ fn history_view(screen: &vt100::Screen, history: &History, scrollback: usize) ->
     out.push_str("\x1b[m\x1b]8;;\x1b\\");
     out.push_str(&screen.input_mode_formatted());
     out
-}
-
-fn non_zero(n: u16) -> NonZeroU16 {
-    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -801,7 +796,7 @@ mod tests {
     use super::SCROLLBACK_LINES;
     use super::SpawnMode;
     use super::Terminal;
-    use super::non_zero;
+    use crate::non_zero;
 
     /// Output covering what history views must reproduce: SGR colors (16, 256
     /// and RGB) left on across line ends, bold, italic, underline and inverse,
@@ -1017,10 +1012,7 @@ mod tests {
         let wide_screen = wide.screen();
         assert_eq!(wide_screen.active_hyperlink(), None);
         assert!(wide_screen.row_wrapped(0));
-        let explicit = vt100::Hyperlink {
-            id: "w1".into(),
-            uri: "https://wrap.example/path;a=1".into(),
-        };
+        let explicit = vt100::Hyperlink::new("w1", "https://wrap.example/path;a=1");
         for col in 0..12 {
             assert_eq!(wide_screen.hyperlink(0, col), Some(&explicit));
         }

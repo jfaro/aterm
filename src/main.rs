@@ -13,9 +13,14 @@ mod server;
 mod session;
 mod shell;
 
+use std::num::NonZeroU16;
 use std::process::ExitCode;
 
 use clap::Parser;
+
+pub(crate) fn non_zero(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+}
 
 /// A minimal terminal multiplexer for coding agents.
 ///

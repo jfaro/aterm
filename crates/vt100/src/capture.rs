@@ -64,14 +64,6 @@ impl<'a> RowContents<'a> {
         Self { row, hyperlinks }
     }
 
-    /// Returns the OSC 8 [`Hyperlink`](crate::Hyperlink) attached to the cell
-    /// at `col`, if any.
-    #[must_use]
-    pub fn hyperlink(&self, col: u16) -> Option<&'a crate::Hyperlink> {
-        let cell = self.row.get(col)?;
-        self.hyperlinks.get(cell.hyperlink_id())
-    }
-
     /// Writes the contents of the row to the provided buffer, in the same
     /// format as [`Screen::contents_formatted_basic`].
     ///
@@ -132,23 +124,17 @@ impl<'a> Iterator for BasicFormattedToPlainIndexed<'a> {
             self.capture = if let Some(osc_body) = after.strip_prefix(']') {
                 let st_pos = osc_body.find("\x1b\\").map(|i| (i, 2));
                 let bel_pos = osc_body.find('\x07').map(|i| (i, 1));
-                match (st_pos, bel_pos) {
-                    (Some((i, _)), Some((j, u))) if j < i => {
-                        self.index += 1 + j + u;
-                        &osc_body[j + u..]
-                    }
-                    (Some((i, t)), _) => {
-                        self.index += 1 + i + t;
-                        &osc_body[i + t..]
-                    }
-                    (None, Some((j, u))) => {
-                        self.index += 1 + j + u;
-                        &osc_body[j + u..]
-                    }
-                    (None, None) => {
-                        self.index += after.len();
-                        ""
-                    }
+                if let Some((pos, term_len)) = [st_pos, bel_pos]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|&(pos, _)| pos)
+                {
+                    let end = pos + term_len;
+                    self.index += 1 + end;
+                    &osc_body[end..]
+                } else {
+                    self.index += after.len();
+                    ""
                 }
             } else if let Some((esc_body, after_esc)) = after.split_once('m') {
                 self.index += esc_body.len() + 1;

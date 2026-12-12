@@ -5,19 +5,26 @@ use alloc::vec::Vec;
 
 pub const MAX_URI_LEN: usize = 4096;
 pub const MAX_ID_LEN: usize = 256;
+pub const MAX_ROW_HYPERLINK_BYTES: usize = 8192;
 const GC_MIN_WATERMARK: usize = 512;
 
 /// An OSC 8 terminal hyperlink attached to one or more cells.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Hyperlink {
-    /// The hyperlink identifier (explicit from `id=` or synthesized per span).
-    pub id: String,
-
-    /// The hyperlink target URI.
-    pub uri: String,
+    id: String,
+    uri: String,
 }
 
 impl Hyperlink {
+    /// Creates a new hyperlink with the given identifier and target URI.
+    #[must_use]
+    pub fn new(id: impl Into<String>, uri: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            uri: uri.into(),
+        }
+    }
+
     /// Returns the hyperlink identifier.
     #[must_use]
     pub fn id(&self) -> &str {
@@ -106,12 +113,9 @@ impl HyperlinkTable {
             return id;
         }
 
-        if self.slots.len() >= usize::from(u16::MAX) {
+        let Ok(id) = u16::try_from(self.slots.len() + 1) else {
             return 0;
-        }
-
-        // Checked `< u16::MAX` above, so `slots.len() + 1` always fits in `u16`.
-        let id = u16::try_from(self.slots.len() + 1).unwrap();
+        };
         self.slots.push(Some(Arc::clone(&arc)));
         self.by_link.insert(arc, id);
         id
@@ -128,9 +132,7 @@ impl HyperlinkTable {
         self.slots.truncate(new_len);
 
         self.free_slots.clear();
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            // `slots.len()` never exceeds `u16::MAX`.
-            let id = u16::try_from(idx + 1).unwrap();
+        for (id, slot) in (1u16..=u16::MAX).zip(self.slots.iter_mut()) {
             if !live.get(usize::from(id)).copied().unwrap_or(false) {
                 if let Some(link) = slot.take() {
                     self.by_link.remove(&link);
@@ -167,7 +169,7 @@ pub fn parse_osc8(
         append_sanitized_uri_part(part, &mut uri);
     }
 
-    if uri.is_empty() || uri.len() > MAX_URI_LEN {
+    if uri.is_empty() {
         return None;
     }
 
@@ -575,7 +577,7 @@ mod tests {
         }
 
         struct ScrollRecorder {
-            rows: Vec<(String, bool, Option<Hyperlink>)>,
+            rows: Vec<(String, bool)>,
         }
 
         impl crate::Callbacks for ScrollRecorder {
@@ -596,8 +598,7 @@ mod tests {
                 let mut probe = FirstOutput(false);
                 let _ = contents.write_formatted_basic(&mut probe, &mut state);
                 let wrapped = !probe.0;
-                self.rows
-                    .push((text, wrapped, contents.hyperlink(0).cloned()));
+                self.rows.push((text, wrapped));
             }
         }
 
@@ -615,13 +616,10 @@ mod tests {
         assert!(recorded[0].1, "row 0 should be marked wrapped");
         assert!(!recorded[1].1, "row 1 should not be marked wrapped");
         assert!(!recorded[2].1, "row 2 should not be marked wrapped");
-        assert_eq!(recorded[0].2.as_ref().map(Hyperlink::id), Some("w1"));
-        assert_eq!(recorded[1].2.as_ref().map(Hyperlink::id), Some("w1"));
-        assert_eq!(recorded[2].2.as_ref().map(Hyperlink::id), Some("g1"));
 
         // Every captured row must close OSC 8 cleanly and round-trip via a second parser.
         let mut replay = parser(3, 6, 0);
-        for (idx, (row_text, _, _)) in recorded.iter().take(3).enumerate() {
+        for (idx, (row_text, _)) in recorded.iter().take(3).enumerate() {
             replay.process(format!("\x1b[{};1H\x1b[m{row_text}", idx + 1).as_bytes());
             assert_eq!(
                 replay.screen().active_hyperlink(),
@@ -763,5 +761,160 @@ mod tests {
         assert_eq!(p.screen().active_hyperlink(), None);
         assert_eq!(p.screen().hyperlink(0, 0), None);
         assert_eq!(p.screen().hyperlink_table_len(), 0);
+    }
+
+    #[test]
+    fn row_hyperlink_budget_caps_amplification_and_preserves_text_and_sgr() {
+        const COLS: u16 = 200;
+        let mut p = parser(2, COLS, 0);
+        let empty = p.screen().clone();
+
+        let long_uri = format!("https://example.com/{}", "a".repeat(3980));
+        assert_eq!(long_uri.len(), 4000);
+
+        // Row 0: alternating 4 KB OSC 8 link and plain cells with distinct SGR styles.
+        let mut input = String::new();
+        for col in 0..COLS {
+            let ch = char::from(b'A' + u8::try_from(col % 26).unwrap());
+            if col % 2 == 0 {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut input,
+                    format_args!("\x1b[1;31m\x1b]8;id=l{col};{long_uri}\x1b\\{ch}"),
+                );
+            } else {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut input,
+                    format_args!("\x1b]8;;\x1b\\\x1b[0;32m{ch}"),
+                );
+            }
+        }
+        // Row 1: one 4 KB OSC 8 link spanning all 200 columns must cost only one open.
+        let _ = core::fmt::Write::write_fmt(
+            &mut input,
+            format_args!(
+                "\x1b[2;1H\x1b[0;34m\x1b]8;id=span;{long_uri}\x1b\\{}\x1b]8;;\x1b\\",
+                "z".repeat(usize::from(COLS)),
+            ),
+        );
+        p.process(input.as_bytes());
+
+        let assert_replayed_rows = |replayed: &crate::Screen, label: &str| {
+            assert_eq!(
+                replayed.active_hyperlink(),
+                None,
+                "{label} leaked open OSC 8"
+            );
+            for col in 0..COLS {
+                let expected_ch = char::from(b'A' + u8::try_from(col % 26).unwrap()).to_string();
+                let cell = replayed.cell(0, col).unwrap();
+                assert_eq!(
+                    cell.contents(),
+                    expected_ch,
+                    "{label} text mismatch at {col}"
+                );
+                if col % 2 == 0 {
+                    assert!(cell.bold(), "{label} bold mismatch at {col}");
+                    assert_eq!(
+                        cell.fgcolor(),
+                        crate::Color::Idx(1),
+                        "{label} fg mismatch at {col}"
+                    );
+                } else {
+                    assert!(!cell.bold(), "{label} bold mismatch at {col}");
+                    assert_eq!(
+                        cell.fgcolor(),
+                        crate::Color::Idx(2),
+                        "{label} fg mismatch at {col}"
+                    );
+                    assert_eq!(
+                        replayed.hyperlink(0, col),
+                        None,
+                        "{label} plain cell {col} inherited hyperlink"
+                    );
+                }
+            }
+            assert_eq!(
+                replayed.hyperlink(0, 0).map(Hyperlink::id),
+                Some("l0"),
+                "{label} dropped first link within budget"
+            );
+            assert_eq!(
+                replayed.hyperlink(0, COLS - 2),
+                None,
+                "{label} exceeded per-row hyperlink budget"
+            );
+
+            // Row 1 continuing an already-open hyperlink must preserve all 200 cells.
+            for col in 0..COLS {
+                let cell = replayed.cell(1, col).unwrap();
+                assert_eq!(cell.contents(), "z");
+                assert_eq!(cell.fgcolor(), crate::Color::Idx(4));
+                assert_eq!(
+                    replayed.hyperlink(1, col).map(Hyperlink::id),
+                    Some("span"),
+                    "{label} dropped continued link at row 1 col {col}"
+                );
+            }
+        };
+
+        // 1. rows_formatted / contents_formatted
+        let formatted_rows: Vec<String> = p.screen().rows_formatted(0, COLS).collect();
+        assert!(
+            formatted_rows[0].len() <= MAX_ROW_HYPERLINK_BYTES + 2048,
+            "rows_formatted row 0 too large: {} bytes",
+            formatted_rows[0].len(),
+        );
+        let mut replay_formatted = parser(2, COLS, 0);
+        replay_formatted.process(p.screen().contents_formatted().as_bytes());
+        assert_replayed_rows(replay_formatted.screen(), "contents_formatted");
+
+        // 2. contents_formatted_basic
+        let basic = p.screen().contents_formatted_basic();
+        let basic_rows: Vec<&str> = basic.split('\n').collect();
+        assert!(
+            basic_rows[0].len() <= MAX_ROW_HYPERLINK_BYTES + 2048,
+            "contents_formatted_basic row 0 too large: {} bytes",
+            basic_rows[0].len(),
+        );
+        let mut replay_basic = parser(2, COLS, 0);
+        for (idx, row_str) in basic_rows.iter().enumerate() {
+            replay_basic.process(format!("\x1b[{};1H\x1b[m{row_str}", idx + 1).as_bytes());
+            assert_eq!(replay_basic.screen().active_hyperlink(), None);
+        }
+        assert_replayed_rows(replay_basic.screen(), "contents_formatted_basic");
+
+        // 3. rows_diff / contents_diff
+        let diff_rows: Vec<String> = p.screen().rows_diff(&empty, 0, COLS).collect();
+        assert!(
+            diff_rows[0].len() <= MAX_ROW_HYPERLINK_BYTES + 2048,
+            "rows_diff row 0 too large: {} bytes",
+            diff_rows[0].len(),
+        );
+        let mut replay_diff = parser(2, COLS, 0);
+        replay_diff.process(empty.contents_formatted().as_bytes());
+        replay_diff.process(p.screen().contents_diff(&empty).as_bytes());
+        assert_replayed_rows(replay_diff.screen(), "contents_diff");
+    }
+
+    #[test]
+    fn osc8_rejects_semicolon_truncated_uris_past_vte_param_limit() {
+        let mut p = parser(2, 40, 0);
+
+        // Two semicolons inside the URI (5 OSC params total) are preserved intact.
+        p.process(b"\x1b]8;id=ok;https://example.com/a;b=1;c=2\x1b\\A");
+        assert_eq!(
+            p.screen().hyperlink(0, 0),
+            Some(&Hyperlink::new("ok", "https://example.com/a;b=1;c=2")),
+        );
+
+        // 14 semicolons inside the URI exceed vte's 16-param cap; must reject and clear
+        // the prior active hyperlink instead of storing a silently truncated URL.
+        let many_semis: String = (0..15)
+            .map(|i| format!("p{i}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        p.process(format!("\x1b]8;id=trunc;https://example.com/{many_semis}\x1b\\B").as_bytes());
+        assert_eq!(p.screen().hyperlink(0, 1), None);
+        assert_eq!(p.screen().active_hyperlink(), None);
     }
 }

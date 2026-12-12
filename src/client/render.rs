@@ -1089,8 +1089,7 @@ mod tests {
         pane.resume_command = Some("opencode -s ses_da31779aeffeoahL7CeyadTFj8 --auto".into());
 
         let mut view = View::new(super::super::view::Sidebar::default());
-        view.screen =
-            vt100::Parser::new(super::super::non_zero(24), super::super::non_zero(110), 0);
+        view.screen = vt100::Parser::new(crate::non_zero(24), crate::non_zero(110), 0);
         view.screen.process(b"\x1b[4;6H");
         view.set_panes(vec![pane], vec![]);
 
@@ -1225,7 +1224,7 @@ mod tests {
             vec![make_pane(1, None, AgentState::Unknown, PaneState::Active)],
             vec![],
         );
-        view.screen = vt100::Parser::new(super::super::non_zero(4), super::super::non_zero(20), 0);
+        view.screen = vt100::Parser::new(crate::non_zero(4), crate::non_zero(20), 0);
         view.screen.process(
             b"\x1b[38;2;12;34;56;48;2;78;90;123mR\
               \x1b[0;38;5;196;48;5;21mI\

@@ -9,7 +9,6 @@ mod view;
 use std::ffi::CStr;
 use std::io::Write;
 use std::io::stdout;
-use std::num::NonZeroU16;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -832,8 +831,8 @@ impl App {
     async fn refresh_screen(&mut self) {
         self.screen_dirty = false;
         let mut screen = vt100::Parser::new(
-            non_zero(self.pane_area.height),
-            non_zero(self.pane_area.width),
+            crate::non_zero(self.pane_area.height),
+            crate::non_zero(self.pane_area.width),
             0,
         );
         let pane = self.view.focused;
@@ -897,10 +896,6 @@ impl App {
             self.reported_focus = Some(self.view.focused);
         }
     }
-}
-
-fn non_zero(n: u16) -> NonZeroU16 {
-    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
 fn tty_for_fd(fd: libc::c_int) -> Option<String> {

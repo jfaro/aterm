@@ -112,8 +112,7 @@ mod tests {
     #[test]
     fn text_joins_wrapped_rows_and_trims_trailing_blanks() {
         // Rows: "abcde " soft-wraps into "fgh", then "xy   ", then "last".
-        let mut parser =
-            vt100::Parser::new(super::super::non_zero(4), super::super::non_zero(6), 0);
+        let mut parser = vt100::Parser::new(crate::non_zero(4), crate::non_zero(6), 0);
         parser.process(b"abcde fgh\r\nxy   \r\nlast");
         let screen = parser.screen();
         assert_eq!(selection((0, 0), (5, 2)).text(screen), "abcde fgh\nxy");
