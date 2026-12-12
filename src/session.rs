@@ -8,6 +8,8 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -15,22 +17,109 @@ use serde::Serialize;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneInfo;
 
-const CURRENT_VERSION: u32 = 1;
+const CURRENT_VERSION: u32 = v2::VERSION;
 
-pub use v1::Session as SavedSession;
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+pub use v2::Session as SavedSession;
 
 mod v1 {
-    use super::FolderInfo;
-    use super::PaneInfo;
+    use serde::Deserialize;
+
+    use crate::agent::SessionId;
+    use crate::detect::AgentState;
+    use crate::protocol::FolderId;
+    use crate::protocol::FolderInfo;
+    use crate::protocol::PaneId;
+    use crate::protocol::lenient_session;
+
+    pub const VERSION: u32 = 1;
+
+    #[derive(Deserialize)]
+    pub struct PaneInfo {
+        pub id: PaneId,
+        pub name: String,
+        pub auto_named: bool,
+        pub command: String,
+        pub cwd: String,
+        pub rows: u16,
+        pub cols: u16,
+        pub agent: Option<String>,
+        pub status: AgentState,
+        pub status_since: u64,
+        pub rule: Option<String>,
+        #[serde(default)]
+        pub folder: Option<FolderId>,
+        #[serde(default)]
+        pub archived: bool,
+        #[serde(
+            default,
+            alias = "claude_session",
+            deserialize_with = "lenient_session"
+        )]
+        pub agent_session: Option<SessionId>,
+        #[serde(default)]
+        pub agent_args: Option<Vec<String>>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct Session {
+        pub folders: Vec<FolderInfo>,
+        pub panes: Vec<PaneInfo>,
+    }
+}
+
+mod v2 {
     use serde::Deserialize;
     use serde::Serialize;
 
-    pub const VERSION: u32 = 1;
+    use super::FolderInfo;
+    use super::PaneInfo;
+    use super::v1;
+    use crate::protocol::PaneState;
+
+    pub const VERSION: u32 = 2;
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
     pub struct Session {
         pub folders: Vec<FolderInfo>,
         pub panes: Vec<PaneInfo>,
+    }
+
+    impl From<v1::PaneInfo> for PaneInfo {
+        fn from(old: v1::PaneInfo) -> Self {
+            Self {
+                id: old.id,
+                name: old.name,
+                auto_named: old.auto_named,
+                command: old.command,
+                cwd: old.cwd,
+                rows: old.rows,
+                cols: old.cols,
+                agent: old.agent,
+                status: old.status,
+                status_since: old.status_since,
+                rule: old.rule,
+                folder: old.folder,
+                state: if old.archived {
+                    PaneState::Seen
+                } else {
+                    PaneState::Active
+                },
+                agent_session: old.agent_session,
+                agent_args: old.agent_args,
+                resume_command: None,
+            }
+        }
+    }
+
+    impl From<v1::Session> for Session {
+        fn from(old: v1::Session) -> Self {
+            Self {
+                folders: old.folders,
+                panes: old.panes.into_iter().map(Into::into).collect(),
+            }
+        }
     }
 }
 
@@ -67,10 +156,21 @@ pub fn save(folders: Vec<FolderInfo>, panes: Vec<PaneInfo>, path: &Path) -> std:
         crate::paths::ensure_private_dir(dir)?;
     }
 
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&tagged)?)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    std::fs::rename(&tmp, path)
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("session.json");
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+    let result = (|| {
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&tagged)?)?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Read and migrate a saved session from `path`.
@@ -99,10 +199,8 @@ pub fn load(path: &Path) -> Option<SavedSession> {
 
     // Parse the session data using the recorded version.
     let session = match envelope.version {
-        // Saved session is from this version of aterm. The conversion is a
-        // no-op today, but becomes real once a v2 struct exists to convert into.
-        #[allow(clippy::useless_conversion)]
         v1::VERSION => serde_json::from_slice::<v1::Session>(&bytes).map(Into::into),
+        v2::VERSION => serde_json::from_slice::<v2::Session>(&bytes),
 
         // Saved session is from a newer version of aterm.
         v if v > CURRENT_VERSION => {
@@ -132,105 +230,216 @@ pub fn load(path: &Path) -> Option<SavedSession> {
 mod tests {
     use super::*;
     use crate::detect::AgentState;
+    use crate::protocol::PaneState;
 
-    fn pane(archived: bool) -> PaneInfo {
+    fn pane(state: PaneState) -> PaneInfo {
         PaneInfo {
             id: 1,
-            name: "p".into(),
+            name: "Fix auth".into(),
             auto_named: true,
-            command: "claude".into(),
-            cwd: "/".into(),
+            command: "opencode --auto".into(),
+            cwd: "/work/aterm".into(),
             rows: 24,
             cols: 80,
-            agent: Some("claude".into()),
-            status: AgentState::Idle,
+            agent: Some("opencode".into()),
+            status: if state == PaneState::Archived {
+                AgentState::Unknown
+            } else {
+                AgentState::Idle
+            },
             status_since: 0,
             rule: None,
-            folder: None,
-            archived,
+            folder: Some(7),
+            state,
             agent_session: Some(
-                "11111111-2222-4333-8444-555555555555"
+                "ses_da31779aeffeoahL7CeyadTFj8"
                     .to_owned()
                     .try_into()
                     .unwrap(),
             ),
             agent_args: Some(vec!["--auto".into()]),
+            resume_command: None,
         }
     }
 
-    #[test]
-    fn session_round_trips_new_fields_and_old_files_load_without_them() {
-        let dir = std::env::temp_dir().join(format!("aterm-session-test-{}", std::process::id()));
+    fn temp_path(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("aterm-session-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("session.json");
+        (dir, path)
+    }
 
-        save(vec![], vec![pane(true)], &path).unwrap();
-        assert_eq!(load(&path).unwrap().panes, vec![pane(true)]);
+    #[test]
+    fn v1_session_migrates_archived_flag_to_seen_and_active() {
+        let (dir, path) = temp_path("v1-migrate");
+        let v1_json = serde_json::json!({
+            "version": 1,
+            "folders": [{ "id": 1, "name": "work", "collapsed": false }],
+            "panes": [
+                {
+                    "id": 1,
+                    "name": "seen-pane",
+                    "auto_named": false,
+                    "command": "claude",
+                    "cwd": "/repo",
+                    "rows": 24,
+                    "cols": 80,
+                    "agent": "claude",
+                    "status": "idle",
+                    "status_since": 100,
+                    "rule": null,
+                    "folder": 1,
+                    "archived": true,
+                    "agent_session": "11111111-2222-4333-8444-555555555555",
+                    "agent_args": ["--auto"]
+                },
+                {
+                    "id": 2,
+                    "name": "active-explicit",
+                    "auto_named": true,
+                    "command": "shell",
+                    "cwd": "/repo",
+                    "rows": 24,
+                    "cols": 80,
+                    "agent": null,
+                    "status": "unknown",
+                    "status_since": 0,
+                    "rule": null,
+                    "folder": null,
+                    "archived": false
+                },
+                {
+                    "id": 3,
+                    "name": "active-omitted",
+                    "auto_named": true,
+                    "command": "shell",
+                    "cwd": "/repo",
+                    "rows": 24,
+                    "cols": 80,
+                    "agent": null,
+                    "status": "unknown",
+                    "status_since": 0,
+                    "rule": null,
+                    "folder": null
+                }
+            ]
+        });
+        std::fs::write(&path, v1_json.to_string()).unwrap();
 
-        // A session saved by an older build has neither key.
-        let mut old = serde_json::to_value(SavedSession {
-            folders: vec![],
-            panes: vec![pane(true)],
-        })
-        .unwrap();
-        let old_pane = old["panes"][0].as_object_mut().unwrap();
-        old_pane.remove("archived");
-        old_pane.remove("agent_session");
-        old_pane.remove("agent_args");
-        std::fs::write(&path, old.to_string()).unwrap();
-        let loaded = load(&path).unwrap();
-
+        let loaded = load(&path).expect("v1 session should migrate");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(!loaded.panes[0].archived);
-        assert_eq!(loaded.panes[0].agent_session, None);
-        assert_eq!(loaded.panes[0].agent_args, None);
+
+        assert_eq!(loaded.panes.len(), 3);
+        assert_eq!(loaded.panes[0].state, PaneState::Seen);
+        assert_eq!(loaded.panes[1].state, PaneState::Active);
+        assert_eq!(loaded.panes[2].state, PaneState::Active);
+    }
+
+    #[test]
+    fn v2_session_round_trips_active_seen_and_archived_panes() {
+        let (dir, path) = temp_path("v2-roundtrip");
+        let folder = FolderInfo {
+            id: 7,
+            name: "work".into(),
+            collapsed: true,
+        };
+        let panes = vec![
+            PaneInfo {
+                id: 1,
+                ..pane(PaneState::Active)
+            },
+            PaneInfo {
+                id: 2,
+                name: "Reviewed".into(),
+                auto_named: false,
+                ..pane(PaneState::Seen)
+            },
+            PaneInfo {
+                id: 3,
+                name: "Paused task".into(),
+                auto_named: true,
+                cwd: "/work/other".into(),
+                ..pane(PaneState::Archived)
+            },
+        ];
+
+        save(vec![folder.clone()], panes.clone(), &path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let loaded = load(&path).expect("v2 session should load");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(raw["version"], 2);
+        assert_eq!(loaded.folders, vec![folder]);
+        assert_eq!(loaded.panes, panes);
     }
 
     #[test]
     fn legacy_claude_session_key_loads_as_agent_session() {
-        let dir =
-            std::env::temp_dir().join(format!("aterm-legacy-key-test-{}", std::process::id()));
-        let path = dir.join("session.json");
-        let mut file = serde_json::to_value(SavedSession {
-            folders: vec![],
-            panes: vec![pane(false)],
-        })
-        .unwrap();
-        let old_pane = file["panes"][0].as_object_mut().unwrap();
-        let id = old_pane.remove("agent_session").unwrap();
-        old_pane.insert("claude_session".into(), id);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&path, file.to_string()).unwrap();
-        let loaded = load(&path);
+        let (dir, path) = temp_path("legacy-key");
+        let v1_json = serde_json::json!({
+            "folders": [],
+            "panes": [{
+                "id": 1,
+                "name": "p",
+                "auto_named": true,
+                "command": "claude",
+                "cwd": "/",
+                "rows": 24,
+                "cols": 80,
+                "agent": "claude",
+                "status": "idle",
+                "status_since": 0,
+                "rule": null,
+                "folder": null,
+                "archived": false,
+                "claude_session": "11111111-2222-4333-8444-555555555555"
+            }]
+        });
+        std::fs::write(&path, v1_json.to_string()).unwrap();
 
+        let loaded = load(&path).expect("legacy v1 file should load");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(loaded.unwrap().panes, vec![pane(false)]);
+
+        assert_eq!(loaded.panes[0].state, PaneState::Active);
+        assert_eq!(
+            loaded.panes[0]
+                .agent_session
+                .as_ref()
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("11111111-2222-4333-8444-555555555555")
+        );
     }
 
     #[test]
-    fn invalid_agent_session_drops_only_that_id() {
-        let dir = std::env::temp_dir().join(format!("aterm-bad-id-test-{}", std::process::id()));
-        let path = dir.join("session.json");
+    fn invalid_agent_session_on_archived_pane_drops_only_that_id() {
+        let (dir, path) = temp_path("bad-id");
         let folder = FolderInfo {
             id: 7,
             name: "f".into(),
             collapsed: false,
         };
+        let archived = pane(PaneState::Archived);
         let good = PaneInfo {
             id: 2,
-            folder: Some(7),
-            ..pane(false)
+            ..pane(PaneState::Active)
         };
-        let mut file = serde_json::to_value(SavedSession {
-            folders: vec![folder.clone()],
-            panes: vec![pane(true), good.clone()],
-        })
+        save(
+            vec![folder.clone()],
+            vec![archived.clone(), good.clone()],
+            &path,
+        )
         .unwrap();
-        file["panes"][0]["agent_session"] = "../../etc/passwd".into();
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&path, file.to_string()).unwrap();
-        let loaded = load(&path);
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["panes"][0]["agent_session"] = "../../etc/passwd".into();
+        std::fs::write(&path, raw.to_string()).unwrap();
 
+        let loaded = load(&path);
         std::fs::remove_dir_all(&dir).unwrap();
+
         let loaded = loaded.expect("one bad id must not fail the whole load");
         assert_eq!(loaded.folders, vec![folder]);
         assert_eq!(
@@ -238,7 +447,7 @@ mod tests {
             vec![
                 PaneInfo {
                     agent_session: None,
-                    ..pane(true)
+                    ..archived
                 },
                 good
             ]
