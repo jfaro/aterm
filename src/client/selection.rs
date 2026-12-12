@@ -16,6 +16,9 @@ pub struct Selection {
 
     /// Whether the button is still held.
     pub dragging: bool,
+
+    /// Whether the pointer moved off `anchor` at any point during the drag.
+    pub moved: bool,
 }
 
 impl Selection {
@@ -24,12 +27,26 @@ impl Selection {
             anchor: at,
             head: at,
             dragging: true,
+            moved: false,
+        }
+    }
+
+    /// Moves `head` to a new cell, recording whether the drag ever left `anchor`.
+    pub fn update(&mut self, head: Position) {
+        self.head = head;
+        if head != self.anchor {
+            self.moved = true;
         }
     }
 
     /// Whether the selection covers no more than the cell it started on.
     pub fn is_empty(&self) -> bool {
         self.anchor == self.head
+    }
+
+    /// Whether the pointer never moved off `anchor`, distinguishing a click from a cancelled drag.
+    pub fn is_click(&self) -> bool {
+        !self.moved && self.is_empty()
     }
 
     /// First and last selected cells in reading order, both inclusive.
@@ -83,7 +100,32 @@ mod tests {
             anchor: Position::new(anchor.0, anchor.1),
             head: Position::new(head.0, head.1),
             dragging: false,
+            moved: anchor != head,
         }
+    }
+
+    /// Verifies that a bare click stays a click while a drag out and back cancels it.
+    #[test]
+    fn click_distinguishes_bare_click_from_cancelled_drag() {
+        let anchor = Position::new(3, 4);
+        let mut s = Selection::start(anchor);
+        assert!(s.is_empty());
+        assert!(s.is_click());
+
+        // Same-cell jitter does not turn a click into a drag.
+        s.update(anchor);
+        assert!(s.is_empty());
+        assert!(s.is_click());
+
+        // Moving off the anchor marks the gesture as a drag.
+        s.update(Position::new(5, 4));
+        assert!(!s.is_empty());
+        assert!(!s.is_click());
+
+        // Returning to the anchor cancels selection without becoming a click again.
+        s.update(anchor);
+        assert!(s.is_empty());
+        assert!(!s.is_click());
     }
 
     #[test]
