@@ -46,7 +46,7 @@ impl Selection {
 
     /// Whether the pointer never moved off `anchor`, distinguishing a click from a cancelled drag.
     pub fn is_click(&self) -> bool {
-        !self.moved && self.is_empty()
+        !self.moved
     }
 
     /// First and last selected cells in reading order, both inclusive.

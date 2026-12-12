@@ -177,159 +177,148 @@ mod tests {
         );
     }
 
+    fn mouse_parser(seq: &[u8]) -> vt100::Parser {
+        let mut parser = vt100::Parser::new(crate::non_zero(10), crate::non_zero(10), 0);
+        parser.process(seq);
+        parser
+    }
+
     /// Verifies that click reports follow mouse protocol mode, encoding, button, and modifiers.
     #[test]
     fn click_reports_follow_mouse_modes_encodings_buttons_and_modifiers() {
-        let mut parser =
-            vt100::Parser::new(super::super::non_zero(10), super::super::non_zero(10), 0);
         assert_eq!(
-            encode_mouse_click(MouseButton::Left, KeyModifiers::NONE, 2, 4, parser.screen()),
+            encode_mouse_click(
+                MouseButton::Left,
+                KeyModifiers::NONE,
+                2,
+                4,
+                mouse_parser(b"").screen(),
+            ),
             None
         );
 
         // X10 Press-only mode (?9h): emits press only.
-        parser.process(b"\x1b[?9h");
-        assert_eq!(
-            encode_mouse_click(MouseButton::Left, KeyModifiers::NONE, 2, 4, parser.screen())
-                .as_deref(),
-            Some("\x1b[M #%")
-        );
-        parser.process(b"\x1b[?1006h");
-        assert_eq!(
-            encode_mouse_click(
+        for (seq, button, mods, expected) in [
+            (
+                b"\x1b[?9h".as_slice(),
+                MouseButton::Left,
+                KeyModifiers::NONE,
+                "\x1b[M #%",
+            ),
+            (
+                b"\x1b[?9h\x1b[?1006h",
                 MouseButton::Right,
                 KeyModifiers::SHIFT,
-                2,
-                4,
-                parser.screen()
-            )
-            .as_deref(),
-            Some("\x1b[<6;3;5M")
-        );
-
-        // PressRelease (?1000h), ButtonMotion (?1002h), AnyMotion (?1003h): press + release.
-        for mode_seq in [b"\x1b[?1000h".as_slice(), b"\x1b[?1002h", b"\x1b[?1003h"] {
-            let mut p =
-                vt100::Parser::new(super::super::non_zero(10), super::super::non_zero(10), 0);
-            p.process(mode_seq);
-            p.process(b"\x1b[?1006h");
+                "\x1b[<6;3;5M",
+            ),
+        ] {
+            let parser = mouse_parser(seq);
             assert_eq!(
-                encode_mouse_click(MouseButton::Left, KeyModifiers::NONE, 2, 4, p.screen())
-                    .as_deref(),
-                Some("\x1b[<0;3;5M\x1b[<0;3;5m")
-            );
-            assert_eq!(
-                encode_mouse_click(MouseButton::Middle, KeyModifiers::NONE, 2, 4, p.screen())
-                    .as_deref(),
-                Some("\x1b[<1;3;5M\x1b[<1;3;5m")
-            );
-            assert_eq!(
-                encode_mouse_click(MouseButton::Right, KeyModifiers::NONE, 2, 4, p.screen())
-                    .as_deref(),
-                Some("\x1b[<2;3;5M\x1b[<2;3;5m")
+                encode_mouse_click(button, mods, 2, 4, parser.screen()).as_deref(),
+                Some(expected)
             );
         }
 
+        // PressRelease (?1000h), ButtonMotion (?1002h), AnyMotion (?1003h): press + release.
+        for seq in [
+            b"\x1b[?1000h\x1b[?1006h".as_slice(),
+            b"\x1b[?1002h\x1b[?1006h",
+            b"\x1b[?1003h\x1b[?1006h",
+        ] {
+            let parser = mouse_parser(seq);
+            for (button, expected) in [
+                (MouseButton::Left, "\x1b[<0;3;5M\x1b[<0;3;5m"),
+                (MouseButton::Middle, "\x1b[<1;3;5M\x1b[<1;3;5m"),
+                (MouseButton::Right, "\x1b[<2;3;5M\x1b[<2;3;5m"),
+            ] {
+                assert_eq!(
+                    encode_mouse_click(button, KeyModifiers::NONE, 2, 4, parser.screen())
+                        .as_deref(),
+                    Some(expected)
+                );
+            }
+        }
+
         // SGR modifiers: Shift (4), Alt (8), Control (16), and combined (28).
-        parser.process(b"\x1b[?1000h\x1b[?1006h");
-        assert_eq!(
-            encode_mouse_click(
+        let sgr = mouse_parser(b"\x1b[?1000h\x1b[?1006h");
+        for (button, mods, col, row, expected) in [
+            (
                 MouseButton::Left,
                 KeyModifiers::SHIFT,
                 0,
                 0,
-                parser.screen()
-            )
-            .as_deref(),
-            Some("\x1b[<4;1;1M\x1b[<4;1;1m")
-        );
-        assert_eq!(
-            encode_mouse_click(
+                "\x1b[<4;1;1M\x1b[<4;1;1m",
+            ),
+            (
                 MouseButton::Middle,
                 KeyModifiers::ALT,
                 0,
                 0,
-                parser.screen()
-            )
-            .as_deref(),
-            Some("\x1b[<9;1;1M\x1b[<9;1;1m")
-        );
-        assert_eq!(
-            encode_mouse_click(
+                "\x1b[<9;1;1M\x1b[<9;1;1m",
+            ),
+            (
                 MouseButton::Right,
                 KeyModifiers::CONTROL,
                 0,
                 0,
-                parser.screen()
-            )
-            .as_deref(),
-            Some("\x1b[<18;1;1M\x1b[<18;1;1m")
-        );
-        assert_eq!(
-            encode_mouse_click(
+                "\x1b[<18;1;1M\x1b[<18;1;1m",
+            ),
+            (
                 MouseButton::Left,
                 KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
                 2,
                 4,
-                parser.screen()
-            )
-            .as_deref(),
-            Some("\x1b[<28;3;5M\x1b[<28;3;5m")
-        );
+                "\x1b[<28;3;5M\x1b[<28;3;5m",
+            ),
+        ] {
+            assert_eq!(
+                encode_mouse_click(button, mods, col, row, sgr.screen()).as_deref(),
+                Some(expected)
+            );
+        }
 
-        // Default legacy encoding: press with cb, release with 3 | mod_bits; coords clamp at 127.
-        let mut default_parser =
-            vt100::Parser::new(super::super::non_zero(10), super::super::non_zero(10), 0);
-        default_parser.process(b"\x1b[?1000h");
-        assert_eq!(
-            encode_mouse_click(
+        // Legacy default (?1000h) clamps coords at 127 and releases with 3 | mod_bits;
+        // UTF-8 (?1005h) encodes coords above 95 as UTF-8.
+        for (seq, button, mods, col, row, expected) in [
+            (
+                b"\x1b[?1000h".as_slice(),
                 MouseButton::Left,
                 KeyModifiers::NONE,
                 2,
                 4,
-                default_parser.screen()
-            )
-            .as_deref(),
-            Some("\x1b[M #%\x1b[M##%")
-        );
-        assert_eq!(
-            encode_mouse_click(
+                "\x1b[M #%\x1b[M##%",
+            ),
+            (
+                b"\x1b[?1000h",
                 MouseButton::Right,
                 KeyModifiers::SHIFT | KeyModifiers::CONTROL,
                 2,
                 4,
-                default_parser.screen()
-            )
-            .as_deref(),
-            // Press cb = 2 | 4 | 16 = 22 -> 54 ('6'); release cb = 3 | 4 | 16 = 23 -> 55 ('7').
-            Some("\x1b[M6#%\x1b[M7#%")
-        );
-        assert_eq!(
-            encode_mouse_click(
+                "\x1b[M6#%\x1b[M7#%",
+            ),
+            (
+                b"\x1b[?1000h",
                 MouseButton::Left,
                 KeyModifiers::NONE,
                 100,
                 120,
-                default_parser.screen()
-            )
-            .as_deref(),
-            Some("\x1b[M \x7f\x7f\x1b[M#\x7f\x7f")
-        );
-
-        // UTF-8 encoding (?1005h): encodes coordinates above 95 as UTF-8 instead of clamping to 127.
-        default_parser.process(b"\x1b[?1005h");
-        assert_eq!(
-            encode_mouse_click(
+                "\x1b[M \x7f\x7f\x1b[M#\x7f\x7f",
+            ),
+            (
+                b"\x1b[?1000h\x1b[?1005h",
                 MouseButton::Left,
                 KeyModifiers::NONE,
                 100,
                 120,
-                default_parser.screen()
-            )
-            .as_deref(),
-            // col 100 -> 101 + 32 = 133 (U+0085), row 120 -> 121 + 32 = 153 (U+0099).
-            Some("\x1b[M \u{85}\u{99}\x1b[M#\u{85}\u{99}")
-        );
+                "\x1b[M \u{85}\u{99}\x1b[M#\u{85}\u{99}",
+            ),
+        ] {
+            let parser = mouse_parser(seq);
+            assert_eq!(
+                encode_mouse_click(button, mods, col, row, parser.screen()).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
