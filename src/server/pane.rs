@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 use std::io::Read;
 use std::io::Write;
-use std::num::NonZeroU16;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,8 +18,6 @@ use portable_pty::CommandBuilder;
 use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::native_pty_system;
-
-use vt100_server as vt;
 
 use super::history;
 use super::history::EraseScanner;
@@ -47,7 +44,7 @@ struct InputState {
 pub struct Terminal {
     /// Emulator state; locked briefly for every write and read.
     /// Keeps no scrollback itself; rows that scroll off go to `TerminalCallbacks::history`.
-    parser: Mutex<vt::Parser<TerminalCallbacks>>,
+    parser: Mutex<vt100::Parser<TerminalCallbacks>>,
 
     /// Bumped after every chunk of output; observers compare it to detect change.
     output_seq: AtomicU64,
@@ -78,26 +75,26 @@ struct TerminalCallbacks {
     sync_active: bool,
 }
 
-impl vt::Callbacks for TerminalCallbacks {
-    fn on_scroll(&mut self, row: vt::capture::RowContents<'_>, alternate_screen: bool) {
+impl vt100::Callbacks for TerminalCallbacks {
+    fn on_scroll(&mut self, row: vt100::capture::RowContents<'_>, alternate_screen: bool) {
         // The alternate screen keeps no history.
         if alternate_screen {
             return;
         }
         self.row_text.clear();
-        let mut state = vt::capture::BasicFormattedCaptureState::new();
+        let mut state = vt100::capture::BasicFormattedCaptureState::new();
         let _ = row.write_formatted_basic(&mut self.row_text, &mut state);
         let wrapped = !starts_new_line(&row, &mut state);
         self.history.push(&self.row_text, wrapped);
     }
 
-    fn set_window_title(&mut self, _: &mut vt::Screen, title: &[u8]) {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         self.title = String::from_utf8_lossy(title).into_owned();
     }
 
     fn unhandled_csi(
         &mut self,
-        screen: &mut vt::Screen,
+        screen: &mut vt100::Screen,
         i1: Option<u8>,
         i2: Option<u8>,
         params: &[&[u16]],
@@ -130,17 +127,17 @@ impl vt::Callbacks for TerminalCallbacks {
 }
 
 /// DECRQM status code for a DEC private mode: `1` set, `2` reset, `0` unrecognized.
-fn dec_mode_status(screen: &vt::Screen, mode: u16, sync_active: bool) -> u8 {
+fn dec_mode_status(screen: &vt100::Screen, mode: u16, sync_active: bool) -> u8 {
     let set = match mode {
         1 => screen.application_cursor(),
-        9 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::Press,
+        9 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::Press,
         25 => !screen.hide_cursor(),
         47 | 1049 => screen.alternate_screen(),
-        1000 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::PressRelease,
-        1002 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::ButtonMotion,
-        1003 => screen.mouse_protocol_mode() == vt::MouseProtocolMode::AnyMotion,
-        1005 => screen.mouse_protocol_encoding() == vt::MouseProtocolEncoding::Utf8,
-        1006 => screen.mouse_protocol_encoding() == vt::MouseProtocolEncoding::Sgr,
+        1000 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::PressRelease,
+        1002 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::ButtonMotion,
+        1003 => screen.mouse_protocol_mode() == vt100::MouseProtocolMode::AnyMotion,
+        1005 => screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Utf8,
+        1006 => screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr,
         2004 => screen.bracketed_paste(),
         2026 => sync_active,
         _ => return 0,
@@ -152,8 +149,8 @@ fn dec_mode_status(screen: &vt::Screen, mode: u16, sync_active: bool) -> u8 {
 /// wrap. vt100 only exposes this as the newline it writes before the next row,
 /// so write `row` again with the same state and stop at the first output.
 fn starts_new_line(
-    row: &vt::capture::RowContents<'_>,
-    state: &mut vt::capture::BasicFormattedCaptureState,
+    row: &vt100::capture::RowContents<'_>,
+    state: &mut vt100::capture::BasicFormattedCaptureState,
 ) -> bool {
     struct FirstOutput(bool);
     impl std::fmt::Write for FirstOutput {
@@ -184,9 +181,9 @@ pub struct AnsiSnapshot {
 impl Terminal {
     fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: Mutex::new(vt::Parser::new_with_callbacks(
-                non_zero(rows),
-                non_zero(cols),
+            parser: Mutex::new(vt100::Parser::new_with_callbacks(
+                crate::non_zero(rows),
+                crate::non_zero(cols),
                 0,
                 TerminalCallbacks {
                     title: String::new(),
@@ -379,7 +376,7 @@ impl Terminal {
         self.parser
             .lock()
             .unwrap()
-            .set_size(non_zero(rows), non_zero(cols));
+            .set_size(crate::non_zero(rows), crate::non_zero(cols));
         drop(input);
         self.output_seq.fetch_add(1, Ordering::Release);
         replies
@@ -390,7 +387,7 @@ impl Terminal {
 /// terminal of the same size: history rows on top, then the top of the live
 /// screen. Soft-wrapped rows flow into the next row, as vt100 itself draws
 /// them, so a client still joins them when copying.
-fn history_view(screen: &vt::Screen, history: &History, scrollback: usize) -> String {
+fn history_view(screen: &vt100::Screen, history: &History, scrollback: usize) -> String {
     let (rows, cols) = screen.size();
     let (rows, cols) = (usize::from(rows.get()), cols.get());
     let from_history = scrollback.min(rows);
@@ -429,10 +426,6 @@ fn history_view(screen: &vt::Screen, history: &History, scrollback: usize) -> St
     out.push_str("\x1b[m");
     out.push_str(&screen.input_mode_formatted());
     out
-}
-
-fn non_zero(n: u16) -> NonZeroU16 {
-    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -691,9 +684,13 @@ mod tests {
         out.into_bytes()
     }
 
-    /// vt100 0.16 kept history itself; it is the reference for history views.
+    /// vt100 can keep history itself; it is the reference for history views.
     fn reference(rows: u16, cols: u16) -> vt100::Parser {
-        vt100::Parser::new(rows, cols, SCROLLBACK_LINES)
+        vt100::Parser::new(
+            crate::non_zero(rows),
+            crate::non_zero(cols),
+            SCROLLBACK_LINES,
+        )
     }
 
     fn feed(terminal: &Terminal, reference: &mut vt100::Parser, bytes: &[u8]) {
@@ -706,7 +703,12 @@ mod tests {
 
     /// Draws both sides' `pane.read` bytes the way the client does, on a fresh
     /// parser, and compares every cell and soft-wrap flag at each offset.
-    fn assert_history_views_match(terminal: &Terminal, reference: &mut vt100::Parser, step: usize) {
+    fn assert_history_views_match(
+        terminal: &Terminal,
+        reference: &mut vt100::Parser,
+        step: usize,
+        ignore_truncated_ref_wraps: bool,
+    ) {
         let (rows, cols) = reference.screen().size();
         reference.screen_mut().set_scrollback(usize::MAX);
         let max = reference.screen().scrollback();
@@ -721,23 +723,27 @@ mod tests {
         let mut diffs = Vec::new();
         let offsets = (0..=max)
             .step_by(step)
-            .chain(max.saturating_sub(rows as usize)..=max);
+            .chain(max.saturating_sub(usize::from(rows.get()))..=max);
         for k in offsets {
             reference.screen_mut().set_scrollback(k);
-            let want = draw(&reference.screen().state_formatted());
+            let want = draw(reference.screen().state_formatted().as_bytes());
             reference.screen_mut().set_scrollback(0);
             let snapshot = terminal.ansi(k);
             assert_eq!(snapshot.scrollback, k);
             let got = draw(&snapshot.ansi);
             let (want, got) = (want.screen(), got.screen());
-            for row in 0..rows {
-                if want.row_wrapped(row) != got.row_wrapped(row) {
+            for row in 0..rows.get() {
+                if want.row_wrapped(row) != got.row_wrapped(row)
+                    && !(ignore_truncated_ref_wraps
+                        && want.row_wrapped(row)
+                        && !got.row_wrapped(row))
+                {
                     diffs.push(format!(
                         "offset {k} row {row}: wrapped {}",
                         want.row_wrapped(row)
                     ));
                 }
-                for col in 0..cols {
+                for col in 0..cols.get() {
                     let (a, b) = (want.cell(row, col).unwrap(), got.cell(row, col).unwrap());
                     let blank = |c: &vt100::Cell| c.contents().trim().is_empty();
                     // On a blank cell only the background, inverse and underline show.
@@ -778,7 +784,7 @@ mod tests {
             &mut reference,
             &mixed_output(300, rows.into(), cols.into()),
         );
-        assert_history_views_match(&terminal, &mut reference, 1);
+        assert_history_views_match(&terminal, &mut reference, 1, false);
     }
 
     #[test]
@@ -791,7 +797,7 @@ mod tests {
             &mut reference,
             &mixed_output(10_500, rows.into(), cols.into()),
         );
-        assert_history_views_match(&terminal, &mut reference, 37);
+        assert_history_views_match(&terminal, &mut reference, 37, false);
     }
 
     #[test]
@@ -805,13 +811,16 @@ mod tests {
             &mixed_output(120, rows.into(), cols.into()),
         );
         terminal.resize(rows, 25);
-        reference.screen_mut().set_size(rows, 25);
+        reference
+            .screen_mut()
+            .set_size(crate::non_zero(rows), crate::non_zero(25));
         feed(
             &terminal,
             &mut reference,
             &mixed_output(50, rows.into(), 25),
         );
-        assert_history_views_match(&terminal, &mut reference, 1);
+        // Upstream vt100 0.18.1 leaves `wrapped` set when serializing narrowed scrollback rows.
+        assert_history_views_match(&terminal, &mut reference, 1, true);
     }
 
     /// vt100 0.16 drew a soft-wrapped history row that is now narrower than the
@@ -821,7 +830,7 @@ mod tests {
         let terminal = Terminal::new(2, 4);
         terminal.process(b"abcdefgh\r\nend\r\n");
         terminal.resize(2, 10);
-        let mut client = vt100::Parser::new(2, 10, 0);
+        let mut client = vt100::Parser::new(crate::non_zero(2), crate::non_zero(10), 0);
         client.process(&terminal.ansi(3).ansi);
         let rows: Vec<String> = client.screen().rows(0, 10).collect();
         assert_eq!(rows, ["abcd", "efgh"]);
