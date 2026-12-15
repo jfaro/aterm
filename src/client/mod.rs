@@ -330,14 +330,45 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let head = self.clamped_pane_cell(position);
+                let in_pane = self.pane_cell(position);
                 if let Some(selection) = &mut self.view.selection
                     && selection.dragging
                 {
-                    selection.head = head;
+                    selection.update(head, in_pane != Some(selection.anchor));
                 }
             }
-            MouseEventKind::Up(MouseButton::Left) => self.finish_selection(),
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(cell) = self.finish_selection()
+                    && self.pane_cell(position) == Some(cell)
+                {
+                    self.forward_mouse_click(MouseButton::Left, mouse.modifiers, cell)
+                        .await;
+                }
+            }
+            MouseEventKind::Down(button @ (MouseButton::Middle | MouseButton::Right)) => {
+                if let Some(cell) = self.pane_cell(position) {
+                    self.forward_mouse_click(button, mouse.modifiers, cell)
+                        .await;
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// Forwards a pane-relative click to a program that enabled mouse reporting.
+    async fn forward_mouse_click(
+        &mut self,
+        button: MouseButton,
+        modifiers: KeyModifiers,
+        cell: Position,
+    ) {
+        if self.view.scrollback != 0 {
+            return;
+        }
+        if let Some(report) =
+            input::encode_mouse_click(button, modifiers, cell.x, cell.y, self.view.screen.screen())
+        {
+            self.send_to_focused(PaneInput::Text(report)).await;
         }
     }
 
@@ -371,23 +402,23 @@ impl App {
         )
     }
 
-    /// Ends a drag, copying what it covered; a click without a drag selects nothing.
-    fn finish_selection(&mut self) {
-        let Some(selection) = &mut self.view.selection else {
-            return;
-        };
+    /// Ends a drag, copying what it covered. Returns the clicked cell for a bare
+    /// click without drag motion, or `None` for a real or cancelled drag.
+    fn finish_selection(&mut self) -> Option<Position> {
+        let selection = self.view.selection.as_mut()?;
         if !selection.dragging {
-            return;
+            return None;
         }
         selection.dragging = false;
         if selection.is_empty() {
+            let click = (!selection.moved).then_some(selection.anchor);
             self.view.selection = None;
-            return;
+            return click;
         }
 
         let text = selection.text(self.view.screen.screen());
         if text.is_empty() {
-            return;
+            return None;
         }
         let mut out = stdout();
         let copied = out
@@ -402,6 +433,7 @@ impl App {
             }
             Err(err) => self.view.message = Some(format!("copy failed: {err}")),
         }
+        None
     }
 
     /// Routes the wheel over the pane the way a terminal would: to the program
