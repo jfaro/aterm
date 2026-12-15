@@ -1,5 +1,7 @@
 //! Pure rendering: draws a [`View`] and never mutates it.
 
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::LazyLock;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -20,6 +22,8 @@ use ratatui::widgets::Borders;
 use ratatui::widgets::Clear;
 use ratatui::widgets::Paragraph;
 
+use super::hyperlinks::LinkGrid;
+use super::hyperlinks::ResolvedLink;
 use super::keybindings::PREFIX_BINDINGS;
 use super::keybindings::RESIZE_BINDINGS;
 use super::selection::Selection;
@@ -31,6 +35,7 @@ use super::view::View;
 use super::view::areas;
 use crate::detect::AgentState;
 use crate::protocol::FolderInfo;
+use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
 use crate::protocol::unix_millis;
 
@@ -84,12 +89,13 @@ static HELP: LazyLock<Vec<HelpSection>> = LazyLock::new(|| {
 });
 
 /// Draws `view` as of `now`, which dates the sidebar's status durations.
-pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
+pub fn render(frame: &mut Frame, view: &View, now: SystemTime, links: &mut LinkGrid) {
+    let area = frame.area();
     let Areas {
         sidebar,
         pane,
         status,
-    } = areas(frame.area(), &view.sidebar);
+    } = areas(area, &view.sidebar);
 
     // Render the sidebar.
     if !sidebar.is_empty() {
@@ -97,7 +103,7 @@ pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
     }
 
     // Render the pane and status areas.
-    render_pane(frame, pane, view);
+    render_pane(frame, pane, view, links);
     render_status(frame, status, view);
 
     // Render sidebar junction.
@@ -112,25 +118,26 @@ pub fn render(frame: &mut Frame, view: &View, now: SystemTime) {
     if let Some(toast) = &view.toast
         && now < toast.until
     {
-        render_toast(frame, pane, &toast.text);
+        render_toast(frame, pane, &toast.text, links);
     }
 
     // Render help modal.
     if matches!(view.mode, Mode::Help) {
-        render_help(frame, frame.area());
+        render_help(frame, area, links);
     }
 
     // Render confirm modal. Its background can change under the dialog (e.g.
     // focus jumping to another pane as the one it asks about closes), so the
     // backdrop hides the screen entirely rather than competing with it.
     if let Mode::Confirm { name, .. } = &view.mode {
-        render_backdrop(frame, frame.area());
-        render_confirm(frame, frame.area(), name);
+        render_backdrop(frame, area, links);
+        render_confirm(frame, area, name);
     }
 }
 
 /// Blanks `area` to a solid dark fill, hiding whatever was drawn there.
-fn render_backdrop(frame: &mut Frame, area: Rect) {
+fn render_backdrop(frame: &mut Frame, area: Rect, links: &mut LinkGrid) {
+    links.clear_rect(area);
     frame.render_widget(Clear, area);
     frame.render_widget(
         Block::new().style(Style::new().bg(Color::Rgb(20, 20, 24))),
@@ -140,7 +147,7 @@ fn render_backdrop(frame: &mut Frame, area: Rect) {
 
 /// Draws `text` in a small bordered box in the bottom-right corner of `area`,
 /// or nothing if `area` is too small to hold it.
-fn render_toast(frame: &mut Frame, area: Rect, text: &str) {
+fn render_toast(frame: &mut Frame, area: Rect, text: &str, links: &mut LinkGrid) {
     let width = text.chars().count() as u16 + 4;
     let height = 3;
     if area.width < width || area.height < height {
@@ -151,12 +158,13 @@ fn render_toast(frame: &mut Frame, area: Rect, text: &str) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().green());
     let message = Paragraph::new(text).green().centered().block(block);
+    links.clear_rect(popup);
     frame.render_widget(Clear, popup);
     frame.render_widget(message, popup);
 }
 
 /// Draws [`HELP`] in a bordered popup centered on `area`, clipped if `area` is too small.
-fn render_help(frame: &mut Frame, area: Rect) {
+fn render_help(frame: &mut Frame, area: Rect, links: &mut LinkGrid) {
     let key_width = HELP
         .iter()
         .flat_map(|(_, rows)| rows.iter())
@@ -193,6 +201,7 @@ fn render_help(frame: &mut Frame, area: Rect) {
     };
 
     let inner = block.inner(popup).inner(Margin::new(1, 0));
+    links.clear_rect(popup);
     frame.render_widget(Clear, popup);
     frame.render_widget(block, popup);
     frame.render_widget(Paragraph::new(lines), inner);
@@ -404,8 +413,8 @@ fn format_elapsed(elapsed: Duration) -> String {
     }
 }
 
-fn render_pane(frame: &mut Frame, area: Rect, view: &View) {
-    if view.focused.is_none() {
+fn render_pane(frame: &mut Frame, area: Rect, view: &View, links: &mut LinkGrid) {
+    let Some(focused) = view.focused else {
         let hint =
             Paragraph::new("no panes — press ctrl-b c for a shell, ctrl-b a to run a command")
                 .fg(MUTED)
@@ -417,10 +426,11 @@ fn render_pane(frame: &mut Frame, area: Rect, view: &View) {
         };
         frame.render_widget(hint, middle);
         return;
-    }
+    };
 
     let screen = view.screen.screen();
-    render_screen(frame, area, screen);
+    let pane_id = view.screen_pane.unwrap_or(focused);
+    render_screen(frame, area, screen, pane_id, links);
     if let Some(selection) = view.selection {
         highlight_selection(frame, area, selection);
     }
@@ -438,15 +448,24 @@ fn render_pane(frame: &mut Frame, area: Rect, view: &View) {
 }
 
 /// Draws `screen`'s visible cells into `area` without rendering a software cursor.
-fn render_screen(frame: &mut Frame, area: Rect, screen: &vt100::Screen) {
+fn render_screen(
+    frame: &mut Frame,
+    area: Rect,
+    screen: &vt100::Screen,
+    pane_id: PaneId,
+    links: &mut LinkGrid,
+) {
     frame.render_widget(Clear, area);
     let buffer = frame.buffer_mut();
+    let mut resolved_cache: HashMap<u16, Rc<ResolvedLink>> = HashMap::new();
     for row in 0..area.height {
         for col in 0..area.width {
             let Some(screen_cell) = screen.cell(row, col) else {
                 continue;
             };
-            let Some(buf_cell) = buffer.cell_mut(Position::new(area.x + col, area.y + row)) else {
+            let x = area.x + col;
+            let y = area.y + row;
+            let Some(buf_cell) = buffer.cell_mut(Position::new(x, y)) else {
                 continue;
             };
             let clipped_wide = screen_cell.is_wide() && col + 1 >= area.width;
@@ -472,6 +491,24 @@ fn render_screen(frame: &mut Frame, area: Rect, screen: &vt100::Screen) {
             let fg = map_vt_color(screen_cell.fgcolor());
             let bg = map_vt_color(screen_cell.bgcolor());
             buf_cell.set_style(Style::reset().fg(fg).bg(bg).add_modifier(modifier));
+
+            let link_id = screen_cell.hyperlink_id();
+            if link_id != 0 && !clipped_wide {
+                let link = resolved_cache.get(&link_id).cloned().or_else(|| {
+                    let link = Rc::new(ResolvedLink::for_pane(
+                        pane_id,
+                        screen.hyperlink_by_id(link_id)?,
+                    ));
+                    resolved_cache.insert(link_id, Rc::clone(&link));
+                    Some(link)
+                });
+                if let Some(link) = link {
+                    if screen_cell.is_wide() {
+                        links.set_continuation(x + 1, y, Rc::clone(&link));
+                    }
+                    links.set(x, y, Some(link));
+                }
+            }
         }
     }
 }
@@ -588,8 +625,9 @@ mod tests {
     fn draw_help(width: u16, height: u16) -> String {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let mut links = LinkGrid::default();
         terminal
-            .draw(|frame| render_help(frame, frame.area()))
+            .draw(|frame| render_help(frame, frame.area(), &mut links))
             .unwrap();
         terminal.backend().to_string()
     }
@@ -609,8 +647,9 @@ mod tests {
     fn toast_sits_in_the_bottom_right_corner() {
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 4)).unwrap();
+        let mut links = LinkGrid::default();
         terminal
-            .draw(|frame| render_toast(frame, frame.area(), "copied"))
+            .draw(|frame| render_toast(frame, frame.area(), "copied", &mut links))
             .unwrap();
         let lines: Vec<String> = terminal
             .backend()
@@ -631,7 +670,7 @@ mod tests {
 
         // Too small to fit: draws nothing rather than a clipped box.
         terminal
-            .draw(|frame| render_toast(frame, Rect::new(0, 0, 6, 4), "copied"))
+            .draw(|frame| render_toast(frame, Rect::new(0, 0, 6, 4), "copied", &mut links))
             .unwrap();
         assert!(
             terminal
@@ -802,8 +841,9 @@ mod tests {
         let area = Rect::new(2, 1, 20, 4);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 6)).unwrap();
+        let mut links = LinkGrid::new(24, 6);
         terminal
-            .draw(|frame| render_pane(frame, area, &view))
+            .draw(|frame| render_pane(frame, area, &view, &mut links))
             .unwrap();
 
         let buffer = terminal.backend().buffer();
@@ -857,8 +897,9 @@ mod tests {
         let narrowed = Rect::new(2, 1, 2, 4);
         let mut narrow_term =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(4, 6)).unwrap();
+        let mut narrow_links = LinkGrid::new(4, 6);
         narrow_term
-            .draw(|frame| render_pane(frame, narrowed, &view))
+            .draw(|frame| render_pane(frame, narrowed, &view, &mut narrow_links))
             .unwrap();
         let narrow_buf = narrow_term.backend().buffer();
         assert_eq!(narrow_buf[(2, 3)].symbol(), "a");
