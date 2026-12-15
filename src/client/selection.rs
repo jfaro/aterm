@@ -31,10 +31,11 @@ impl Selection {
         }
     }
 
-    /// Moves `head` to a new cell, recording whether the drag ever left `anchor`.
-    pub fn update(&mut self, head: Position) {
+    /// Moves `head` to a new cell, recording whether the drag left `anchor`
+    /// (including drags outside the pane that clamp back onto `anchor`).
+    pub fn update(&mut self, head: Position, left_anchor: bool) {
         self.head = head;
-        if head != self.anchor {
+        if left_anchor || head != self.anchor {
             self.moved = true;
         }
     }
@@ -42,11 +43,6 @@ impl Selection {
     /// Whether the selection covers no more than the cell it started on.
     pub fn is_empty(&self) -> bool {
         self.anchor == self.head
-    }
-
-    /// Whether the pointer never moved off `anchor`, distinguishing a click from a cancelled drag.
-    pub fn is_click(&self) -> bool {
-        !self.moved
     }
 
     /// First and last selected cells in reading order, both inclusive.
@@ -107,25 +103,32 @@ mod tests {
         }
     }
 
-    /// Verifies that a bare click stays a click while a drag out and back cancels it.
+    /// Verifies that a bare click keeps `moved` false while in-pane and out-of-pane drags set it.
     #[test]
-    fn click_distinguishes_bare_click_from_cancelled_drag() {
-        let anchor = Position::new(3, 4);
+    fn drag_tracking_distinguishes_bare_click_from_cancelled_and_clamped_drags() {
+        let anchor = Position::new(0, 4);
         let mut s = Selection::start(anchor);
         assert!(s.is_empty());
-        assert!(s.is_click());
+        assert!(!s.moved);
 
-        s.update(anchor);
+        s.update(anchor, false);
         assert!(s.is_empty());
-        assert!(s.is_click());
+        assert!(!s.moved);
 
-        s.update(Position::new(5, 4));
+        s.update(Position::new(5, 4), true);
         assert!(!s.is_empty());
-        assert!(!s.is_click());
+        assert!(s.moved);
 
-        s.update(anchor);
+        s.update(anchor, false);
         assert!(s.is_empty());
-        assert!(!s.is_click());
+        assert!(s.moved);
+
+        // Dragging out into the sidebar clamps `head` back to `anchor` at col 0,
+        // so `left_anchor` must still mark the gesture as moved.
+        let mut edge = Selection::start(anchor);
+        edge.update(anchor, true);
+        assert!(edge.is_empty());
+        assert!(edge.moved);
     }
 
     #[test]

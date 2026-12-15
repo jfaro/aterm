@@ -330,14 +330,17 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let head = self.clamped_pane_cell(position);
+                let in_pane = self.pane_cell(position);
                 if let Some(selection) = &mut self.view.selection
                     && selection.dragging
                 {
-                    selection.update(head);
+                    selection.update(head, in_pane != Some(selection.anchor));
                 }
             }
             MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(cell) = self.finish_selection() {
+                if let Some(cell) = self.finish_selection()
+                    && self.pane_cell(position) == Some(cell)
+                {
                     self.forward_mouse_click(MouseButton::Left, mouse.modifiers, cell)
                         .await;
                 }
@@ -408,7 +411,7 @@ impl App {
         }
         selection.dragging = false;
         if selection.is_empty() {
-            let click = selection.is_click().then_some(selection.anchor);
+            let click = (!selection.moved).then_some(selection.anchor);
             self.view.selection = None;
             return click;
         }
