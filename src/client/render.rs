@@ -449,7 +449,8 @@ fn render_screen(frame: &mut Frame, area: Rect, screen: &vt100::Screen) {
             let Some(buf_cell) = buffer.cell_mut(Position::new(area.x + col, area.y + row)) else {
                 continue;
             };
-            if screen_cell.has_contents() {
+            let clipped_wide = screen_cell.is_wide() && col + 1 >= area.width;
+            if screen_cell.has_contents() && !clipped_wide {
                 buf_cell.set_symbol(screen_cell.contents());
             }
             let mut modifier = Modifier::empty();
@@ -850,5 +851,17 @@ mod tests {
             .map(|(x, _, cell)| (x, cell.symbol()))
             .collect();
         assert_eq!(wide_row_diff, vec![(2, "a"), (3, "构"), (5, "x")]);
+
+        // A wide glyph at the rightmost column of a narrowed pane area must not
+        // overflow into column 0 of the next row during a resize race.
+        let narrowed = Rect::new(2, 1, 2, 4);
+        let mut narrow_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(4, 6)).unwrap();
+        narrow_term
+            .draw(|frame| render_pane(frame, narrowed, &view))
+            .unwrap();
+        let narrow_buf = narrow_term.backend().buffer();
+        assert_eq!(narrow_buf[(2, 3)].symbol(), "a");
+        assert_eq!(narrow_buf[(3, 3)].symbol(), " ");
     }
 }
