@@ -97,7 +97,7 @@ mod tests {
 
     #[test]
     fn wheel_reports_follow_the_programs_mouse_modes() {
-        let mut parser = vt100::Parser::new(10, 10, 0);
+        let mut parser = vt100::Parser::new(crate::non_zero(10), crate::non_zero(10), 0);
         assert_eq!(encode_wheel(true, 0, 0, parser.screen()), None);
 
         parser.process(b"\x1b[?1000h");
