@@ -414,7 +414,7 @@ fn format_elapsed(elapsed: Duration) -> String {
 }
 
 fn render_pane(frame: &mut Frame, area: Rect, view: &View, links: &mut LinkGrid) {
-    if view.focused.is_none() {
+    let Some(focused) = view.focused else {
         let hint =
             Paragraph::new("no panes — press ctrl-b c for a shell, ctrl-b a to run a command")
                 .fg(MUTED)
@@ -426,10 +426,10 @@ fn render_pane(frame: &mut Frame, area: Rect, view: &View, links: &mut LinkGrid)
         };
         frame.render_widget(hint, middle);
         return;
-    }
+    };
 
     let screen = view.screen.screen();
-    let pane_id = view.screen_pane.or(view.focused).unwrap_or(0);
+    let pane_id = view.screen_pane.unwrap_or(focused);
     render_screen(frame, area, screen, pane_id, links);
     if let Some(selection) = view.selection {
         highlight_selection(frame, area, selection);
@@ -493,7 +493,7 @@ fn render_screen(
             buf_cell.set_style(Style::reset().fg(fg).bg(bg).add_modifier(modifier));
 
             let link_id = screen_cell.hyperlink_id();
-            if link_id != 0 {
+            if link_id != 0 && !clipped_wide {
                 let link = resolved_cache.get(&link_id).cloned().or_else(|| {
                     let link = Rc::new(ResolvedLink::for_pane(
                         pane_id,
@@ -503,9 +503,8 @@ fn render_screen(
                     Some(link)
                 });
                 if let Some(link) = link {
-                    // Outer terminals stamp the wide glyph's hyperlink onto its trailing column.
-                    if screen_cell.is_wide() && col + 1 < area.width {
-                        links.set(x + 1, y, Some(Rc::clone(&link)));
+                    if screen_cell.is_wide() {
+                        links.set_continuation(x + 1, y, Rc::clone(&link));
                     }
                     links.set(x, y, Some(link));
                 }
@@ -898,8 +897,9 @@ mod tests {
         let narrowed = Rect::new(2, 1, 2, 4);
         let mut narrow_term =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(4, 6)).unwrap();
+        let mut narrow_links = LinkGrid::new(4, 6);
         narrow_term
-            .draw(|frame| render_pane(frame, narrowed, &view))
+            .draw(|frame| render_pane(frame, narrowed, &view, &mut narrow_links))
             .unwrap();
         let narrow_buf = narrow_term.backend().buffer();
         assert_eq!(narrow_buf[(2, 3)].symbol(), "a");

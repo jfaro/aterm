@@ -37,7 +37,7 @@ impl Command for CloseHyperlink {
 ///
 /// Built exclusively from a validated [`vt100::Hyperlink`], so `id` holds no
 /// control bytes, `;`, or `:` and `uri` holds no control bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedLink {
     id: String,
     uri: String,
@@ -53,12 +53,26 @@ impl ResolvedLink {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CellLink {
+    Direct(Rc<ResolvedLink>),
+    Continuation(Rc<ResolvedLink>),
+}
+
+impl CellLink {
+    fn link(&self) -> &Rc<ResolvedLink> {
+        match self {
+            Self::Direct(link) | Self::Continuation(link) => link,
+        }
+    }
+}
+
 /// Per-cell OSC 8 hyperlink map matching the terminal screen dimensions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkGrid {
     width: u16,
     height: u16,
-    cells: Vec<Option<Rc<ResolvedLink>>>,
+    cells: Vec<Option<CellLink>>,
 }
 
 impl LinkGrid {
@@ -100,20 +114,33 @@ impl LinkGrid {
         }
     }
 
-    /// Assigns `link` to cell `(x, y)` if within bounds.
+    /// Assigns a direct hyperlink to cell `(x, y)` if within bounds.
     pub fn set(&mut self, x: u16, y: u16, link: Option<Rc<ResolvedLink>>) {
         if x < self.width && y < self.height {
             let idx = self.index(x, y);
-            self.cells[idx] = link;
+            self.cells[idx] = link.map(CellLink::Direct);
         }
     }
 
-    fn get(&self, x: u16, y: u16) -> Option<&Rc<ResolvedLink>> {
+    /// Records the trailing column of a linked wide glyph so overwriting it with a
+    /// narrow cell and a linked space still forces the outer terminal to repaint it.
+    pub fn set_continuation(&mut self, x: u16, y: u16, link: Rc<ResolvedLink>) {
+        if x < self.width && y < self.height {
+            let idx = self.index(x, y);
+            self.cells[idx] = Some(CellLink::Continuation(link));
+        }
+    }
+
+    fn get_entry(&self, x: u16, y: u16) -> Option<&CellLink> {
         if x < self.width && y < self.height {
             self.cells[self.index(x, y)].as_ref()
         } else {
             None
         }
+    }
+
+    fn get(&self, x: u16, y: u16) -> Option<&Rc<ResolvedLink>> {
+        self.get_entry(x, y).map(CellLink::link)
     }
 
     /// Marks cells whose hyperlink changed relative to `previous` with
@@ -128,30 +155,25 @@ impl LinkGrid {
                     x += 1;
                     continue;
                 };
-                match cell.diff_option {
-                    CellDiffOption::Skip => {
-                        x += 1;
-                    }
-                    CellDiffOption::ForcedWidth(width) => {
-                        x = x.saturating_add(width.get());
-                    }
-                    CellDiffOption::AlwaysUpdate => {
-                        let cell_width = cell.symbol().width().max(1) as u16;
-                        x = x.saturating_add(cell_width);
-                    }
-                    CellDiffOption::None => {
-                        let cell_width = cell.symbol().width().max(1) as u16;
-                        let span_end = x.saturating_add(cell_width).min(area.right());
-                        let changed = (x..span_end).any(|col| {
-                            let prev = same_size.then(|| previous.get(col, y)).flatten();
-                            !links_equal(self.get(col, y), prev)
-                        });
-                        if changed {
-                            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
-                        }
-                        x = x.saturating_add(cell_width);
+                if matches!(cell.diff_option, CellDiffOption::Skip) {
+                    x += 1;
+                    continue;
+                }
+                let cell_width = match cell.diff_option {
+                    CellDiffOption::ForcedWidth(width) => width.get(),
+                    _ => cell.symbol().width().max(1) as u16,
+                };
+                if matches!(cell.diff_option, CellDiffOption::None) {
+                    let span_end = x.saturating_add(cell_width).min(area.right());
+                    let changed = (x..span_end).any(|col| {
+                        let prev = same_size.then(|| previous.get_entry(col, y)).flatten();
+                        self.get_entry(col, y) != prev
+                    });
+                    if changed {
+                        cell.set_diff_option(CellDiffOption::AlwaysUpdate);
                     }
                 }
+                x = x.saturating_add(cell_width);
             }
         }
     }
@@ -194,27 +216,14 @@ impl LinkBuffer {
 pub struct HyperlinkBackend<W: Write> {
     inner: CrosstermBackend<W>,
     links: LinkBuffer,
-    #[cfg(test)]
-    fixed_size: Option<Size>,
 }
 
 impl<W: Write> HyperlinkBackend<W> {
-    /// Creates a new backend writing to `writer` and querying the live terminal for size.
+    /// Creates a new backend writing to `writer`.
     pub fn new(writer: W) -> Self {
         Self {
             inner: CrosstermBackend::new(writer),
             links: LinkBuffer::default(),
-            #[cfg(test)]
-            fixed_size: None,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn with_size(writer: W, width: u16, height: u16) -> Self {
-        Self {
-            inner: CrosstermBackend::new(writer),
-            links: LinkBuffer::default(),
-            fixed_size: Some(Size::new(width, height)),
         }
     }
 
@@ -235,34 +244,28 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
         let mut active_link: Option<&Rc<ResolvedLink>> = None;
         let mut run: Vec<(u16, u16, &'a Cell)> = Vec::new();
 
-        let write_result = (|| -> io::Result<()> {
-            for (x, y, cell) in content {
-                let desired_link = state.next.get(x, y);
-                if !links_equal(desired_link, active_link) {
-                    if !run.is_empty() {
-                        self.inner.draw(run.drain(..))?;
-                    }
-                    active_link =
-                        write_hyperlink_transition(&mut self.inner, active_link, desired_link)?;
+        for (x, y, cell) in content {
+            let desired_link = state.next.get(x, y);
+            if desired_link != active_link {
+                if !run.is_empty() {
+                    self.inner.draw(run.drain(..))?;
                 }
-                run.push((x, y, cell));
+                write_hyperlink_transition(&mut self.inner, desired_link)?;
+                active_link = desired_link;
             }
-
-            if !run.is_empty() {
-                self.inner.draw(run.drain(..))?;
-            }
-            if active_link.is_some() {
-                queue!(self.inner, CloseHyperlink)?;
-            }
-            Ok(())
-        })();
-
-        if write_result.is_ok() {
-            let LinkState { prev, next } = &mut *state;
-            std::mem::swap(prev, next);
-            next.clear();
+            run.push((x, y, cell));
         }
-        write_result
+
+        if !run.is_empty() {
+            self.inner.draw(run.drain(..))?;
+        }
+        if active_link.is_some() {
+            queue!(self.inner, CloseHyperlink)?;
+        }
+
+        let LinkState { prev, next } = &mut *state;
+        std::mem::swap(prev, next);
+        Ok(())
     }
 
     fn hide_cursor(&mut self) -> io::Result<()> {
@@ -296,21 +299,10 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
     }
 
     fn size(&self) -> io::Result<Size> {
-        #[cfg(test)]
-        if let Some(size) = self.fixed_size {
-            return Ok(size);
-        }
         self.inner.size()
     }
 
     fn window_size(&mut self) -> io::Result<WindowSize> {
-        #[cfg(test)]
-        if let Some(size) = self.fixed_size {
-            return Ok(WindowSize {
-                columns_rows: size,
-                pixels: Size::ZERO,
-            });
-        }
         self.inner.window_size()
     }
 
@@ -319,34 +311,13 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
     }
 }
 
-fn links_equal(a: Option<&Rc<ResolvedLink>>, b: Option<&Rc<ResolvedLink>>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => Rc::ptr_eq(a, b) || a == b,
-        _ => false,
-    }
-}
-
-fn write_hyperlink_transition<'a, W: Write>(
+fn write_hyperlink_transition<W: Write>(
     writer: &mut W,
-    current: Option<&'a Rc<ResolvedLink>>,
-    desired: Option<&'a Rc<ResolvedLink>>,
-) -> io::Result<Option<&'a Rc<ResolvedLink>>> {
-    match desired.filter(|link| !link.uri.is_empty()) {
-        Some(link) => {
-            if link.id.is_empty() {
-                write!(writer, "\x1b]8;;{}\x1b\\", link.uri)?;
-            } else {
-                write!(writer, "\x1b]8;id={};{}\x1b\\", link.id, link.uri)?;
-            }
-            Ok(Some(link))
-        }
-        None => {
-            if current.is_some() {
-                queue!(writer, CloseHyperlink)?;
-            }
-            Ok(None)
-        }
+    desired: Option<&Rc<ResolvedLink>>,
+) -> io::Result<()> {
+    match desired {
+        Some(link) => write!(writer, "\x1b]8;id={};{}\x1b\\", link.id, link.uri),
+        None => queue!(writer, CloseHyperlink),
     }
 }
 
@@ -356,6 +327,8 @@ mod tests {
     use std::time::SystemTime;
 
     use ratatui::Terminal;
+    use ratatui::TerminalOptions;
+    use ratatui::Viewport;
 
     use super::*;
     use crate::client::render;
@@ -392,9 +365,16 @@ mod tests {
         height: u16,
     ) -> (Terminal<HyperlinkBackend<SharedBuf>>, LinkBuffer, SharedBuf) {
         let out = SharedBuf::default();
-        let backend = HyperlinkBackend::with_size(out.clone(), width, height);
+        let backend = HyperlinkBackend::new(out.clone());
         let links = backend.link_buffer();
-        (Terminal::new(backend).unwrap(), links, out)
+        let options = TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, width, height)),
+        };
+        (
+            Terminal::with_options(backend, options).unwrap(),
+            links,
+            out,
+        )
     }
 
     fn make_pane(id: PaneId) -> PaneInfo {
@@ -618,6 +598,18 @@ mod tests {
         );
         assert_eq!(outer.screen().hyperlink(0, 3), None);
         assert_eq!(outer.screen().active_hyperlink(), None);
+
+        // Replacing the linked wide char with narrow + space under the SAME hyperlink
+        // must still repaint col 1 so the outer terminal's cleared continuation keeps the link.
+        view.screen =
+            vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
+        view.screen
+            .process(b"a\x1b]8;id=cjk;https://cjk.example\x1b\\b \x1b]8;;\x1b\\z");
+        draw_view(&mut terminal, &links, &view, SystemTime::UNIX_EPOCH);
+        outer.process(&out.take());
+        let expected_cjk = vt100::Hyperlink::new("p1-cjk", "https://cjk.example");
+        assert_eq!(outer.screen().hyperlink(0, 1), Some(&expected_cjk));
+        assert_eq!(outer.screen().hyperlink(0, 2), Some(&expected_cjk));
 
         view.screen =
             vt100::Parser::new(non_zero(layout.pane.height), non_zero(layout.pane.width), 0);
