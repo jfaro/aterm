@@ -426,7 +426,7 @@ fn history_view(screen: &vt100::Screen, history: &History, scrollback: usize) ->
         out.push_str(&row);
         flow = screen.row_wrapped(r as u16);
     }
-    out.push_str("\x1b[m\x1b]8;;\x1b\\");
+    out.push_str("\x1b[m");
     out.push_str(&screen.input_mode_formatted());
     out
 }
