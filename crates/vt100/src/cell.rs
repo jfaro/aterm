@@ -1,7 +1,7 @@
 use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 // chosen to make the size of the cell struct 32 bytes
-const CONTENT_BYTES: usize = 22;
+const CONTENT_BYTES: usize = 20;
 
 const IS_WIDE: u8 = 0b1000_0000;
 const IS_WIDE_CONTINUATION: u8 = 0b0100_0000;
@@ -193,5 +193,30 @@ impl Cell {
     #[must_use]
     pub fn inverse(&self) -> bool {
         self.attrs.inverse()
+    }
+
+    /// Returns the interned OSC 8 hyperlink identifier for the cell (`0` when
+    /// no hyperlink is attached).
+    #[must_use]
+    pub fn hyperlink_id(&self) -> u16 {
+        self.attrs.hyperlink.get()
+    }
+
+    pub(crate) fn eq_with_hyperlinks(
+        &self,
+        other: &Self,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
+        other_hyperlinks: &crate::hyperlink::HyperlinkTable,
+    ) -> bool {
+        if self.len != other.len || !self.attrs.sgr_eq(&other.attrs) {
+            return false;
+        }
+        if hyperlinks.get(self.attrs.hyperlink.get())
+            != other_hyperlinks.get(other.attrs.hyperlink.get())
+        {
+            return false;
+        }
+        let len = self.len();
+        self.contents[..len] == other.contents[..len]
     }
 }

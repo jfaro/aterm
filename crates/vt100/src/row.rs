@@ -15,7 +15,7 @@ impl Row {
         }
     }
 
-    fn cols(&self) -> u16 {
+    pub fn cols(&self) -> u16 {
         self.cells
             .len()
             .try_into()
@@ -35,7 +35,7 @@ impl Row {
         self.wrapped = false;
     }
 
-    fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
+    pub fn cells(&self) -> impl Iterator<Item = &crate::Cell> {
         self.cells.iter()
     }
 
@@ -121,7 +121,7 @@ impl Row {
         self.wrapped = false;
         if let Some(last_cell) = self.cells.last_mut() {
             if last_cell.is_wide() {
-                last_cell.clear(*last_cell.attrs());
+                last_cell.clear(last_cell.attrs().without_hyperlink());
             }
         }
     }
@@ -181,7 +181,7 @@ impl Row {
                 // (e.g. a shrinking resize that split the pair).
                 // Clear the cell in place instead of indexing past
                 // the end.
-                let attrs = *self.cells[col_idx].attrs();
+                let attrs = self.cells[col_idx].attrs().without_hyperlink();
                 self.cells[col_idx].clear(attrs);
                 return;
             }
@@ -191,7 +191,7 @@ impl Row {
         } else {
             return;
         };
-        other.clear(*other.attrs());
+        other.clear(other.attrs().without_hyperlink());
     }
 
     pub fn write_contents(
@@ -242,6 +242,7 @@ impl Row {
         wrapping: bool,
         prev_pos: Option<crate::grid::Pos>,
         prev_attrs: Option<crate::attrs::Attrs>,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
 
@@ -256,14 +257,12 @@ impl Row {
             }
         });
         let mut prev_attrs = prev_attrs.unwrap_or_default();
+        let mut budget = RowHyperlinkBudget::default();
 
         let first_cell = &self.cells[usize::from(start)];
         if wrapping && first_cell == &crate::cell::Cell::DEFAULT {
-            let default_attrs = crate::cell::Cell::DEFAULT.attrs();
-            if prev_attrs != *default_attrs {
-                default_attrs.write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *default_attrs;
-            }
+            let default_attrs = *crate::cell::Cell::DEFAULT.attrs();
+            budget.write_attrs_diff(contents, default_attrs, &mut prev_attrs, hyperlinks);
             contents.push(' ');
             crate::term::Backspace.write_buf(contents);
             crate::term::EraseChar::new(1).write_buf(contents);
@@ -294,6 +293,10 @@ impl Row {
                         && prev_pos.row + 1 == new_pos.row
                         && prev_pos.col >= self.cols()
                     {
+                        if prev_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                            crate::term::CloseHyperlink.write_buf(contents);
+                            prev_attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+                        }
                         if new_pos.col > 0 {
                             contents.push_str(
                                 &" ".repeat(usize::from(new_pos.col)),
@@ -307,10 +310,7 @@ impl Row {
                             .write_buf(contents);
                     }
                     prev_pos = new_pos;
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
+                    budget.write_attrs_diff(contents, *attrs, &mut prev_attrs, hyperlinks);
                     crate::term::EraseChar::new(pos.col - prev_col)
                         .write_buf(contents);
                     erase = None;
@@ -333,10 +333,7 @@ impl Row {
                         prev_pos = pos;
                     }
 
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
+                    budget.write_attrs_diff(contents, *attrs, &mut prev_attrs, hyperlinks);
 
                     prev_pos.col += if cell.is_wide() { 2 } else { 1 };
                     let cell_contents = cell.contents();
@@ -352,6 +349,10 @@ impl Row {
                 && prev_pos.row + 1 == new_pos.row
                 && prev_pos.col >= self.cols()
             {
+                if prev_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                    crate::term::CloseHyperlink.write_buf(contents);
+                    prev_attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+                }
                 if new_pos.col > 0 {
                     contents.push_str(&" ".repeat(usize::from(new_pos.col)));
                 } else {
@@ -363,10 +364,7 @@ impl Row {
                     .write_buf(contents);
             }
             prev_pos = new_pos;
-            if &prev_attrs != attrs {
-                attrs.write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *attrs;
-            }
+            budget.write_attrs_diff(contents, *attrs, &mut prev_attrs, hyperlinks);
             crate::term::ClearRowForward.write_buf(contents);
         }
 
@@ -377,9 +375,11 @@ impl Row {
         &self,
         writer: &mut impl alloc::fmt::Write,
         current_attrs: &mut crate::attrs::Attrs,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
     ) -> alloc::fmt::Result {
         let mut prev_was_wide = false;
         let mut num_empty = 0;
+        let mut budget = RowHyperlinkBudget::default();
 
         for cell in self.cells() {
             if core::mem::take(&mut prev_was_wide) {
@@ -392,18 +392,26 @@ impl Row {
                 continue;
             }
 
-            for _ in 0..core::mem::take(&mut num_empty) {
-                writer.write_char(' ')?;
+            if num_empty > 0 {
+                if current_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                    crate::term::CloseHyperlink.write_fmt(writer)?;
+                    current_attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+                }
+                for _ in 0..core::mem::take(&mut num_empty) {
+                    writer.write_char(' ')?;
+                }
             }
 
-            let new_attrs = *cell.attrs();
-            new_attrs.write_escape_code_diff_fmt(writer, current_attrs)?;
-            *current_attrs = new_attrs;
+            budget.write_attrs_diff_fmt(writer, *cell.attrs(), current_attrs, hyperlinks)?;
             if cell.has_contents() {
                 writer.write_str(cell.contents())?;
             } else {
                 writer.write_char(' ')?;
             }
+        }
+        if current_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+            crate::term::CloseHyperlink.write_fmt(writer)?;
+            current_attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
         }
         Ok(())
     }
@@ -422,24 +430,22 @@ impl Row {
         prev_wrapping: bool,
         mut prev_pos: crate::grid::Pos,
         mut prev_attrs: crate::attrs::Attrs,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
+        prev_hyperlinks: &crate::hyperlink::HyperlinkTable,
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
         let mut prev_was_wide = false;
+        let mut budget = RowHyperlinkBudget::default();
 
         let first_cell = &self.cells[usize::from(start)];
         let prev_first_cell = &prev.cells[usize::from(start)];
         if wrapping
             && !prev_wrapping
-            && first_cell == prev_first_cell
+            && first_cell.eq_with_hyperlinks(prev_first_cell, hyperlinks, prev_hyperlinks)
             && prev_pos.row + 1 == row
             && prev_pos.col
                 >= self.cols() - u16::from(prev_first_cell.is_wide())
         {
-            let first_cell_attrs = first_cell.attrs();
-            if &prev_attrs != first_cell_attrs {
-                first_cell_attrs
-                    .write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *first_cell_attrs;
-            }
+            budget.write_attrs_diff(contents, *first_cell.attrs(), &mut prev_attrs, hyperlinks);
             let mut cell_contents = prev_first_cell.contents();
             let need_erase = if cell_contents.is_empty() {
                 cell_contents = " ";
@@ -483,6 +489,10 @@ impl Row {
                         && prev_pos.row + 1 == new_pos.row
                         && prev_pos.col >= self.cols()
                     {
+                        if prev_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                            crate::term::CloseHyperlink.write_buf(contents);
+                            prev_attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+                        }
                         if new_pos.col > 0 {
                             contents.push_str(
                                 &" ".repeat(usize::from(new_pos.col)),
@@ -496,17 +506,14 @@ impl Row {
                             .write_buf(contents);
                     }
                     prev_pos = new_pos;
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
+                    budget.write_attrs_diff(contents, *attrs, &mut prev_attrs, hyperlinks);
                     crate::term::EraseChar::new(pos.col - prev_col)
                         .write_buf(contents);
                     erase = None;
                 }
             }
 
-            if cell != prev_cell {
+            if !cell.eq_with_hyperlinks(prev_cell, hyperlinks, prev_hyperlinks) {
                 let attrs = cell.attrs();
                 if cell.has_contents() {
                     if pos != prev_pos {
@@ -522,10 +529,7 @@ impl Row {
                         prev_pos = pos;
                     }
 
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
+                    budget.write_attrs_diff(contents, *attrs, &mut prev_attrs, hyperlinks);
 
                     prev_pos.col += if cell.is_wide() { 2 } else { 1 };
                     contents.push_str(cell.contents());
@@ -540,6 +544,10 @@ impl Row {
                 && prev_pos.row + 1 == new_pos.row
                 && prev_pos.col >= self.cols()
             {
+                if prev_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                    crate::term::CloseHyperlink.write_buf(contents);
+                    prev_attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+                }
                 if new_pos.col > 0 {
                     contents.push_str(&" ".repeat(usize::from(new_pos.col)));
                 } else {
@@ -551,10 +559,7 @@ impl Row {
                     .write_buf(contents);
             }
             prev_pos = new_pos;
-            if &prev_attrs != attrs {
-                attrs.write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *attrs;
-            }
+            budget.write_attrs_diff(contents, *attrs, &mut prev_attrs, hyperlinks);
             crate::term::ClearRowForward.write_buf(contents);
         }
 
@@ -586,17 +591,77 @@ impl Row {
             }
             let end_cell = &self.cells[usize::from(end_pos.col)];
             if end_cell.has_contents() {
-                let attrs = end_cell.attrs();
-                if &prev_attrs != attrs {
-                    attrs.write_escape_code_diff(contents, &prev_attrs);
-                    prev_attrs = *attrs;
-                }
+                budget.write_attrs_diff(contents, *end_cell.attrs(), &mut prev_attrs, hyperlinks);
                 contents.push_str(end_cell.contents());
                 prev_pos.col += if end_cell.is_wide() { 2 } else { 1 };
             }
         }
 
         (prev_pos, prev_attrs)
+    }
+}
+
+#[derive(Default)]
+struct RowHyperlinkBudget {
+    used: usize,
+    exhausted: bool,
+}
+
+impl RowHyperlinkBudget {
+    fn resolve(
+        &mut self,
+        attrs: crate::attrs::Attrs,
+        current_hyperlink: crate::attrs::HyperlinkId,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
+    ) -> crate::attrs::Attrs {
+        if self.exhausted {
+            return attrs.without_hyperlink();
+        }
+        if attrs.hyperlink == current_hyperlink
+            || attrs.hyperlink == crate::attrs::HyperlinkId::NONE
+        {
+            return attrs;
+        }
+        let Some(link) = hyperlinks.get(attrs.hyperlink.get()) else {
+            return attrs.without_hyperlink();
+        };
+        let open_len = crate::term::OpenHyperlink::new(link).encoded_len();
+        let next_used = self.used.saturating_add(open_len);
+        if next_used > crate::hyperlink::MAX_ROW_HYPERLINK_BYTES {
+            self.exhausted = true;
+            return attrs.without_hyperlink();
+        }
+        self.used = next_used;
+        attrs
+    }
+
+    fn write_attrs_diff(
+        &mut self,
+        contents: &mut String,
+        target: crate::attrs::Attrs,
+        current: &mut crate::attrs::Attrs,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
+    ) {
+        let effective = self.resolve(target, current.hyperlink, hyperlinks);
+        if *current != effective {
+            effective.write_escape_code_diff(contents, current, hyperlinks);
+            *current = effective;
+        }
+    }
+
+    fn write_attrs_diff_fmt(
+        &mut self,
+        writer: &mut impl alloc::fmt::Write,
+        target: crate::attrs::Attrs,
+        current: &mut crate::attrs::Attrs,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
+    ) -> alloc::fmt::Result {
+        let effective = self.resolve(target, current.hyperlink, hyperlinks);
+        if *current != effective {
+            effective.write_escape_code_diff_fmt(writer, current, hyperlinks)?;
+            *current = effective;
+        }
+        Ok(())
     }
 }
 
@@ -623,5 +688,20 @@ mod tests {
         let cell = row.get(0).unwrap();
         assert!(!cell.is_wide(), "erased cell must no longer be wide");
         assert!(!cell.has_contents(), "erased cell must be empty");
+    }
+
+    #[test]
+    fn narrowed_scrollback_does_not_soft_wrap_truncated_row() {
+        let nz = |n| core::num::NonZeroU16::new(n).unwrap();
+        let mut p = crate::Parser::new(nz(3), nz(10), 10);
+        // Wrapped 10-col row ("abcdefghij" -> "xy"), scrolled into scrollback.
+        p.process(b"abcdefghijxy\r\n1\r\n2\r\n3\r\n");
+        p.set_size(nz(3), nz(6));
+        p.screen_mut().set_scrollback(3);
+
+        let mut replay = crate::Parser::new(nz(3), nz(6), 0);
+        replay.process(p.screen().state_formatted().as_bytes());
+        assert!(!replay.screen().row_wrapped(0));
+        assert_eq!(replay.screen().contents(), "abcdef\nxy\n1");
     }
 }

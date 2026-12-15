@@ -3,6 +3,8 @@ use alloc::vec::Vec;
 const BASE64: &[u8] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
+// vte::Parser caps OSC parameters at 16 and silently drops trailing ';'-delimited segments.
+const MAX_OSC_PARAMS: usize = 16;
 
 impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
     fn print(&mut self, c: char) {
@@ -191,6 +193,19 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
             [b"0", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);
                 self.callbacks.set_window_title(&mut self.screen, s);
+            }
+            [b"8", ..] if params.len() >= MAX_OSC_PARAMS => {
+                self.screen.clear_hyperlink();
+            }
+            [b"8", raw_params, uri_head, uri_tail @ ..] => {
+                match crate::hyperlink::parse_osc8(raw_params, uri_head, uri_tail) {
+                    Some((explicit_id, uri)) => {
+                        self.screen.set_hyperlink(explicit_id, uri);
+                    }
+                    None => {
+                        self.screen.clear_hyperlink();
+                    }
+                }
             }
             [b"1", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);

@@ -51,9 +51,19 @@ impl BasicFormattedCaptureState {
 /// This type is used by [`Callbacks::on_scroll`][on_scroll].
 ///
 /// [on_scroll]: crate::Callbacks::on_scroll
-pub struct RowContents<'a>(pub(crate) &'a crate::row::Row);
+pub struct RowContents<'a> {
+    row: &'a crate::row::Row,
+    hyperlinks: &'a crate::hyperlink::HyperlinkTable,
+}
 
-impl RowContents<'_> {
+impl<'a> RowContents<'a> {
+    pub(crate) fn new(
+        row: &'a crate::row::Row,
+        hyperlinks: &'a crate::hyperlink::HyperlinkTable,
+    ) -> Self {
+        Self { row, hyperlinks }
+    }
+
     /// Writes the contents of the row to the provided buffer, in the same
     /// format as [`Screen::contents_formatted_basic`].
     ///
@@ -69,9 +79,9 @@ impl RowContents<'_> {
         if state.newline_pending {
             writer.write_char('\n')?;
         }
-        self.0
-            .write_contents_formatted_basic(writer, &mut state.attrs)?;
-        state.newline_pending = !self.0.wrapped();
+        self.row
+            .write_contents_formatted_basic(writer, &mut state.attrs, self.hyperlinks)?;
+        state.newline_pending = !self.row.wrapped();
         Ok(())
     }
 }
@@ -112,14 +122,28 @@ impl<'a> Iterator for BasicFormattedToPlainIndexed<'a> {
             };
 
             self.index += before.len() + 1;
-            self.capture =
-                if let Some((esc_body, after_esc)) = after.split_once('m') {
-                    self.index += esc_body.len() + 1;
-                    after_esc
+            self.capture = if let Some(osc_body) = after.strip_prefix(']') {
+                let st_pos = osc_body.find("\x1b\\").map(|i| (i, 2));
+                let bel_pos = osc_body.find('\x07').map(|i| (i, 1));
+                if let Some((pos, term_len)) = [st_pos, bel_pos]
+                    .into_iter()
+                    .flatten()
+                    .min_by_key(|&(pos, _)| pos)
+                {
+                    let end = pos + term_len;
+                    self.index += 1 + end;
+                    &osc_body[end..]
                 } else {
                     self.index += after.len();
                     ""
-                };
+                }
+            } else if let Some((esc_body, after_esc)) = after.split_once('m') {
+                self.index += esc_body.len() + 1;
+                after_esc
+            } else {
+                self.index += after.len();
+                ""
+            };
 
             if !before.is_empty() {
                 return Some((index, before));
@@ -196,7 +220,19 @@ impl<'a> Iterator for BasicFormattedRows<'a> {
 
         while let Some((i, c)) = chars.next() {
             if c == '\x1b' {
-                while chars.next().is_some_and(|(_, c)| c != 'm') {}
+                if let Some((_, next_c)) = chars.next() {
+                    if next_c == ']' {
+                        let mut prev_esc = false;
+                        for (_, ch) in chars.by_ref() {
+                            if ch == '\x07' || (prev_esc && ch == '\\') {
+                                break;
+                            }
+                            prev_esc = ch == '\x1b';
+                        }
+                    } else if next_c != 'm' {
+                        while chars.next().is_some_and(|(_, ch)| ch != 'm') {}
+                    }
+                }
                 continue;
             }
             if c == '\n' {

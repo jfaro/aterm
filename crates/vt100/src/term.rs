@@ -650,6 +650,49 @@ impl BufWrite for CursorStyle {
     }
 }
 
+#[derive(Debug)]
+#[must_use = "this struct does nothing unless you call write_buf"]
+pub struct OpenHyperlink<'a> {
+    link: &'a crate::Hyperlink,
+}
+
+impl<'a> OpenHyperlink<'a> {
+    pub fn new(link: &'a crate::Hyperlink) -> Self {
+        Self { link }
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        // "\x1b]8;id=" (7) + id + ";" (1) + uri + "\x1b\\" (2)
+        self.link.id().len() + self.link.uri().len() + 10
+    }
+}
+
+impl BufWrite for OpenHyperlink<'_> {
+    fn write_fmt(
+        &self,
+        writer: &mut impl alloc::fmt::Write,
+    ) -> alloc::fmt::Result {
+        writer.write_str("\x1b]8;id=")?;
+        writer.write_str(self.link.id())?;
+        writer.write_char(';')?;
+        writer.write_str(self.link.uri())?;
+        writer.write_str("\x1b\\")
+    }
+}
+
+#[derive(Default, Debug)]
+#[must_use = "this struct does nothing unless you call write_buf"]
+pub struct CloseHyperlink;
+
+impl BufWrite for CloseHyperlink {
+    fn write_fmt(
+        &self,
+        writer: &mut impl alloc::fmt::Write,
+    ) -> alloc::fmt::Result {
+        writer.write_str("\x1b]8;;\x1b\\")
+    }
+}
+
 fn write_itoa<I: itoa::Integer>(
     writer: &mut impl alloc::fmt::Write,
     i: I,

@@ -92,6 +92,7 @@ pub struct Screen {
     cursor_style: CursorStyle,
 
     last_char: Option<char>,
+    hyperlinks: crate::hyperlink::HyperlinkTable,
 }
 
 impl Screen {
@@ -122,6 +123,7 @@ impl Screen {
             cursor_style: CursorStyle::default(),
 
             last_char: None,
+            hyperlinks: crate::hyperlink::HyperlinkTable::new(),
         }
     }
 
@@ -186,6 +188,7 @@ impl Screen {
     /// `CSI 2 J` and `CSI 3 J`.
     pub fn clear_scrollback(&mut self) {
         self.grid_mut().erase_all_scrollback(|_| {});
+        self.gc_hyperlinks();
     }
 
     /// Returns the current position in the scrollback.
@@ -329,8 +332,14 @@ impl Screen {
 
     fn write_contents_formatted(&self, contents: &mut String) {
         crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
-        let prev_attrs = self.grid().write_contents_formatted(contents);
-        self.attrs.write_escape_code_diff(contents, &prev_attrs);
+        let prev_attrs = self
+            .grid()
+            .write_contents_formatted(contents, &self.hyperlinks);
+        self.attrs.without_hyperlink().write_escape_code_diff(
+            contents,
+            &prev_attrs,
+            &self.hyperlinks,
+        );
     }
 
     /// Returns the formatted visible contents of the terminal in a "basic"
@@ -383,7 +392,8 @@ impl Screen {
         writer: &mut impl alloc::fmt::Write,
         range: crate::capture::BasicFormattedCaptureRange<'_>,
     ) -> alloc::fmt::Result {
-        self.grid().write_contents_formatted_basic(writer, range)
+        self.grid()
+            .write_contents_formatted_basic(writer, range, &self.hyperlinks)
     }
 
     /// Returns the formatted visible contents of the terminal by row,
@@ -409,7 +419,7 @@ impl Screen {
             // visible_rows can never return enough rows to overflow here
             let i = i.try_into().unwrap();
             let mut contents = String::new();
-            row.write_contents_formatted(
+            let (_, end_attrs) = row.write_contents_formatted(
                 &mut contents,
                 start,
                 width,
@@ -417,9 +427,13 @@ impl Screen {
                 wrapping,
                 None,
                 None,
+                &self.hyperlinks,
             );
+            if end_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                crate::term::CloseHyperlink.write_buf(&mut contents);
+            }
             if start == 0 && width == self.grid.size().cols() {
-                wrapping = row.wrapped();
+                wrapping = row.wrapped() && row.cols() <= width;
             }
             contents
         })
@@ -450,9 +464,15 @@ impl Screen {
         let prev_attrs = self.grid().write_contents_diff(
             contents,
             prev.grid(),
-            prev.attrs,
+            prev.attrs.without_hyperlink(),
+            &self.hyperlinks,
+            &prev.hyperlinks,
         );
-        self.attrs.write_escape_code_diff(contents, &prev_attrs);
+        self.attrs.without_hyperlink().write_escape_code_diff(
+            contents,
+            &prev_attrs,
+            &self.hyperlinks,
+        );
     }
 
     /// Returns a sequence of strings containing escape sequences sufficient to
@@ -480,7 +500,7 @@ impl Screen {
                 // visible_rows can never return enough rows to overflow here
                 let i = i.try_into().unwrap();
                 let mut contents = String::new();
-                row.write_contents_diff(
+                let (_, end_attrs) = row.write_contents_diff(
                     &mut contents,
                     prev_row,
                     start,
@@ -490,7 +510,12 @@ impl Screen {
                     false,
                     crate::grid::Pos { row: i, col: start },
                     crate::attrs::Attrs::default(),
+                    &self.hyperlinks,
+                    &prev.hyperlinks,
                 );
+                if end_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                    crate::term::CloseHyperlink.write_buf(&mut contents);
+                }
                 contents
             })
     }
@@ -611,9 +636,10 @@ impl Screen {
 
     fn write_attributes_formatted(&self, contents: &mut String) {
         crate::term::ClearAttrs.write_buf(contents);
-        self.attrs.write_escape_code_diff(
+        self.attrs.without_hyperlink().write_escape_code_diff(
             contents,
             &crate::attrs::Attrs::default(),
+            &self.hyperlinks,
         );
     }
 
@@ -653,7 +679,7 @@ impl Screen {
     fn write_cursor_state_formatted(&self, contents: &mut String) {
         crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
         self.grid()
-            .write_cursor_position_formatted(contents, None, None);
+            .write_cursor_position_formatted(contents, None, None, &self.hyperlinks);
 
         // we don't just call write_attributes_formatted here, because that
         // would still be confusing - consider the case where the user sets
@@ -668,6 +694,28 @@ impl Screen {
     #[must_use]
     pub fn cell(&self, row: u16, col: u16) -> Option<&crate::Cell> {
         self.grid().visible_cell(crate::grid::Pos { row, col })
+    }
+
+    /// Returns the OSC 8 [`Hyperlink`](crate::Hyperlink) attached to the cell
+    /// at `(row, col)`, if any.
+    #[must_use]
+    pub fn hyperlink(&self, row: u16, col: u16) -> Option<&crate::Hyperlink> {
+        let cell = self.cell(row, col)?;
+        self.hyperlink_by_id(cell.hyperlink_id())
+    }
+
+    /// Looks up an OSC 8 [`Hyperlink`](crate::Hyperlink) by its interned cell
+    /// identifier. Returns `None` for `0` or an unknown identifier.
+    #[must_use]
+    pub fn hyperlink_by_id(&self, id: u16) -> Option<&crate::Hyperlink> {
+        self.hyperlinks.get(id)
+    }
+
+    /// Returns the currently active OSC 8 [`Hyperlink`](crate::Hyperlink) for
+    /// newly drawn text, if any.
+    #[must_use]
+    pub fn active_hyperlink(&self) -> Option<&crate::Hyperlink> {
+        self.hyperlinks.get(self.attrs.hyperlink.get())
     }
 
     /// Returns whether the text in row `row` should wrap to the next line.
@@ -771,6 +819,63 @@ impl Screen {
     #[must_use]
     pub fn inverse(&self) -> bool {
         self.attrs.inverse()
+    }
+
+    pub(crate) fn set_hyperlink(&mut self, explicit_id: Option<String>, uri: String) {
+        let link = if let Some(id) = explicit_id {
+            let link = crate::Hyperlink::from_sanitized(id, uri);
+            if let Some(existing) = self.hyperlinks.lookup(&link) {
+                self.attrs.hyperlink = crate::attrs::HyperlinkId::new(existing);
+                return;
+            }
+            link
+        } else {
+            let id = self.hyperlinks.next_auto_id();
+            crate::Hyperlink::from_sanitized(id, uri)
+        };
+
+        self.attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+        if self.hyperlinks.needs_gc() {
+            self.gc_hyperlinks();
+        }
+        let slot = self.hyperlinks.insert_new(link);
+        self.attrs.hyperlink = crate::attrs::HyperlinkId::new(slot);
+    }
+
+    pub(crate) fn clear_hyperlink(&mut self) {
+        self.attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+    }
+
+    pub(crate) fn gc_hyperlinks(&mut self) {
+        if self.hyperlinks.is_empty() {
+            return;
+        }
+        let mut live = vec![false; self.hyperlinks.mark_capacity()];
+        let mut mark = |id: u16| {
+            if id != 0 {
+                if let Some(slot) = live.get_mut(usize::from(id)) {
+                    *slot = true;
+                }
+            }
+        };
+        mark(self.attrs.hyperlink.get());
+        mark(self.saved_attrs.hyperlink.get());
+        for row in self.grid.all_rows() {
+            for cell in row.cells() {
+                mark(cell.hyperlink_id());
+            }
+        }
+        for row in self.alternate_grid.all_rows() {
+            for cell in row.cells() {
+                mark(cell.hyperlink_id());
+            }
+        }
+        self.hyperlinks.sweep(&live);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hyperlink_table_len(&self) -> usize {
+        self.hyperlinks.len()
     }
 
     pub(crate) fn grid(&self) -> &crate::grid::Grid {
@@ -939,7 +1044,7 @@ impl Screen {
             self.grid_mut()
                 .drawing_cell_mut(old_pos)
                 .unwrap()
-                .clear(attrs);
+                .clear(attrs.without_hyperlink());
             self.grid_mut().col_inc(2);
         } else {
             self.grid_mut().col_inc(1);
@@ -955,7 +1060,7 @@ impl Screen {
         cell_is_wide: bool,
     ) {
         let size = self.grid().size();
-        let attrs = self.attrs;
+        let attrs = self.attrs.without_hyperlink();
 
         if base_pos.col > 0 {
             let prev_cell = self
@@ -968,7 +1073,7 @@ impl Screen {
                 // checked to be greater than 0.
                 .unwrap();
             if prev_cell.is_wide() {
-                prev_cell.clear(*prev_cell.attrs());
+                prev_cell.clear(prev_cell.attrs().without_hyperlink());
             }
         }
 
@@ -1029,17 +1134,25 @@ pub struct WrappedScreen<CB: crate::Callbacks> {
 }
 
 impl<CB: crate::Callbacks> WrappedScreen<CB> {
-    /// Gets the `on_row` callback for methods like
-    /// [`crate::grid::Grid::scroll_up`].
-    fn on_row<'cb>(
-        screen: &Screen,
-        callbacks: &'cb mut CB,
-    ) -> impl FnMut(&crate::row::Row) + 'cb {
-        let is_alternate = screen.mode(MODE_ALTERNATE_SCREEN);
-        move |row| {
-            callbacks
-                .on_scroll(crate::capture::RowContents(row), is_alternate);
-        }
+    fn active_grid_with_on_row<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::grid::Grid, &mut dyn FnMut(&crate::row::Row)) -> R,
+    ) -> R {
+        let is_alternate = self.screen.mode(MODE_ALTERNATE_SCREEN);
+        let grid = if is_alternate {
+            &mut self.screen.alternate_grid
+        } else {
+            &mut self.screen.grid
+        };
+        let hyperlinks = &self.screen.hyperlinks;
+        let callbacks = &mut self.callbacks;
+        let mut on_row = |row: &crate::row::Row| {
+            callbacks.on_scroll(
+                crate::capture::RowContents::new(row, hyperlinks),
+                is_alternate,
+            );
+        };
+        f(grid, &mut on_row)
     }
 
     /// Resizes the screen, calling [`on_scroll`] for each row that is pushed
@@ -1052,25 +1165,31 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         cols: core::num::NonZeroU16,
     ) {
         let callbacks = &mut self.callbacks;
+        let hyperlinks = &self.screen.hyperlinks;
         self.screen
             .grid
             .set_size(crate::grid::Size { rows, cols }, |row| {
-                callbacks.on_scroll(crate::capture::RowContents(row), false);
+                callbacks.on_scroll(
+                    crate::capture::RowContents::new(row, hyperlinks),
+                    false,
+                );
             });
         self.screen.alternate_grid.set_size(
             crate::grid::Size { rows, cols },
             |row| {
-                callbacks.on_scroll(crate::capture::RowContents(row), true);
+                callbacks.on_scroll(
+                    crate::capture::RowContents::new(row, hyperlinks),
+                    true,
+                );
             },
         );
     }
 
     pub fn text(&mut self, c: char) {
-        let screen = &mut self.screen;
-        let pos = screen.grid().pos();
-        let attrs = screen.attrs;
+        let pos = self.screen.grid().pos();
+        let attrs = self.screen.attrs;
 
-        let Some(width) = screen.calculate_width(c) else {
+        let Some(width) = self.screen.calculate_width(c) else {
             return;
         };
 
@@ -1080,21 +1199,22 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         let cell_was_wide;
 
         if width > 0 {
-            let wrap = screen.new_character_should_wrap(width);
-            let on_row = Self::on_row(screen, &mut self.callbacks);
-            screen.grid_mut().col_wrap(width, wrap, on_row);
+            let wrap = self.screen.new_character_should_wrap(width);
+            self.active_grid_with_on_row(|grid, on_row| {
+                grid.col_wrap(width, wrap, on_row);
+            });
             // col_wrap always sets self.grid().pos() to a valid cell
-            base_pos = screen.grid().pos();
+            base_pos = self.screen.grid().pos();
             cell_was_wide =
-                screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+                self.screen.grid().drawing_cell(base_pos).unwrap().is_wide();
 
-            screen
+            self.screen
                 .grid_mut()
                 .drawing_cell_mut(base_pos)
                 .unwrap()
                 .set(c, attrs);
-            screen.last_char = Some(c);
-            screen.grid_mut().col_inc(width);
+            self.screen.last_char = Some(c);
+            self.screen.grid_mut().col_inc(width);
         } else {
             // pos.row is valid, since it comes directly from
             // self.grid().pos() which we assume to always have a
@@ -1104,7 +1224,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 row: pos.row,
                 col: pos.col - 1,
             };
-            if screen
+            if self
+                .screen
                 .grid_mut()
                 .drawing_cell_mut(base_pos)
                 .unwrap()
@@ -1122,22 +1243,23 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 };
             }
             cell_was_wide =
-                screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+                self.screen.grid().drawing_cell(base_pos).unwrap().is_wide();
 
-            screen
+            self.screen
                 .grid_mut()
                 .drawing_cell_mut(base_pos)
                 .unwrap()
                 .append(c);
             let cell_is_wide =
-                screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+                self.screen.grid().drawing_cell(base_pos).unwrap().is_wide();
             if !cell_was_wide && cell_is_wide {
-                let on_row = Self::on_row(screen, &mut self.callbacks);
-                screen.grid_mut().col_wrap(1, false, on_row);
+                self.active_grid_with_on_row(|grid, on_row| {
+                    grid.col_wrap(1, false, on_row);
+                });
                 // col_wrap always leaves self.grid().pos() on a valid cell,
                 // so .drawing_cell(new_pos).unwrap() will always be valid.
-                let new_pos = screen.grid().pos();
-                screen.wrap_widened_cell(base_pos, new_pos);
+                let new_pos = self.screen.grid().pos();
+                self.screen.wrap_widened_cell(base_pos, new_pos);
                 if new_pos.col == 0 {
                     base_pos = new_pos;
                 }
@@ -1145,9 +1267,10 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         }
 
         let cell_is_wide =
-            screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+            self.screen.grid().drawing_cell(base_pos).unwrap().is_wide();
 
-        screen.text_cleanup(base_pos, cell_was_wide, cell_is_wide);
+        self.screen
+            .text_cleanup(base_pos, cell_was_wide, cell_is_wide);
     }
 
     // control codes
@@ -1161,8 +1284,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     }
 
     pub fn lf(&mut self) {
-        let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-        self.screen.grid_mut().row_inc_scroll(1, on_row);
+        self.active_grid_with_on_row(|grid, on_row| grid.row_inc_scroll(1, on_row));
     }
 
     pub fn vt(&mut self) {
@@ -1298,14 +1420,17 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI J
     pub fn ed(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
-        let attrs = self.screen.attrs;
+        let attrs = self.screen.attrs.without_hyperlink();
         match mode {
             0 => self.screen.grid_mut().erase_all_forward(attrs),
             1 => self.screen.grid_mut().erase_all_backward(attrs),
-            2 => self.screen.grid_mut().erase_all(attrs),
+            2 => {
+                self.screen.grid_mut().erase_all(attrs);
+                self.screen.gc_hyperlinks();
+            }
             3 => {
-                let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-                self.screen.grid_mut().erase_all_scrollback(on_row);
+                self.active_grid_with_on_row(|grid, on_row| grid.erase_all_scrollback(on_row));
+                self.screen.gc_hyperlinks();
             }
             _ => unhandled(self),
         }
@@ -1318,7 +1443,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI K
     pub fn el(&mut self, mode: u16, mut unhandled: impl FnMut(&mut Self)) {
-        let attrs = self.screen.attrs;
+        let attrs = self.screen.attrs.without_hyperlink();
         match mode {
             0 => self.screen.grid_mut().erase_row_forward(attrs),
             1 => self.screen.grid_mut().erase_row_backward(attrs),
@@ -1349,8 +1474,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI S
     pub fn su(&mut self, count: u16) {
-        let on_row = Self::on_row(&self.screen, &mut self.callbacks);
-        self.screen.grid_mut().scroll_up(count, on_row);
+        self.active_grid_with_on_row(|grid, on_row| grid.scroll_up(count, on_row));
     }
 
     // CSI T
@@ -1360,7 +1484,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI X
     pub fn ech(&mut self, count: u16) {
-        let attrs = self.screen.attrs;
+        let attrs = self.screen.attrs.without_hyperlink();
         self.screen.grid_mut().erase_cells(count, attrs);
     }
 
@@ -1399,6 +1523,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1049] => {
                     self.decsc();
                     self.screen.alternate_grid.clear();
+                    self.screen.gc_hyperlinks();
                     self.screen.enter_alternate_grid();
                 }
                 [2004] => screen.set_mode(MODE_BRACKETED_PASTE),
@@ -1458,7 +1583,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         // instance with a 0 in it, but vte doesn't allow creating new Params
         // instances
         if params.is_empty() {
-            self.screen.attrs = crate::attrs::Attrs::default();
+            self.screen.attrs.reset_sgr();
             return;
         }
 
@@ -1496,7 +1621,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         loop {
             let screen = &mut self.screen;
             match next_param!() {
-                [0] => screen.attrs = crate::attrs::Attrs::default(),
+                [0] => screen.attrs.reset_sgr(),
                 [1] => screen.attrs.set_bold(),
                 [2] => screen.attrs.set_dim(),
                 [3] => screen.attrs.set_italic(true),

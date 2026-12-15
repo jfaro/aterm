@@ -208,6 +208,14 @@ impl Grid {
         self.rows.iter()
     }
 
+    pub fn all_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
+        self.scrollback
+            .as_ref()
+            .into_iter()
+            .flat_map(|s| s.rows.iter())
+            .chain(self.rows.iter())
+    }
+
     pub fn drawing_rows_mut(
         &mut self,
     ) -> impl Iterator<Item = &mut crate::row::Row> {
@@ -300,6 +308,7 @@ impl Grid {
     pub fn write_contents_formatted(
         &self,
         contents: &mut String,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
     ) -> crate::attrs::Attrs {
         crate::term::ClearAttrs.write_buf(contents);
         crate::term::ClearScreen.write_buf(contents);
@@ -320,16 +329,20 @@ impl Grid {
                 wrapping,
                 Some(prev_pos),
                 Some(prev_attrs),
+                hyperlinks,
             );
             prev_pos = new_pos;
             prev_attrs = new_attrs;
-            wrapping = row.wrapped();
+            // A scrollback row wider than the current screen was truncated at
+            // `self.size.cols()`, so it must not soft-wrap into the next row.
+            wrapping = row.wrapped() && row.cols() <= self.size.cols();
         }
 
         self.write_cursor_position_formatted(
             contents,
             Some(prev_pos),
             Some(prev_attrs),
+            hyperlinks,
         );
 
         prev_attrs
@@ -339,26 +352,29 @@ impl Grid {
         &self,
         writer: &mut impl alloc::fmt::Write,
         range: crate::capture::BasicFormattedCaptureRange<'_>,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
     ) -> alloc::fmt::Result {
         fn write<'a>(
             rows: impl Iterator<Item = &'a crate::row::Row>,
             writer: &mut impl alloc::fmt::Write,
             state: &mut crate::capture::BasicFormattedCaptureState,
+            hyperlinks: &'a crate::hyperlink::HyperlinkTable,
         ) -> alloc::fmt::Result {
-            rows.map(crate::capture::RowContents)
+            rows.map(|row| crate::capture::RowContents::new(row, hyperlinks))
                 .try_for_each(|row| row.write_formatted_basic(writer, state))
         }
         match range {
             crate::capture::BasicFormattedCaptureRange::Full(state) => {
                 if let Some(scrollback) = &self.scrollback {
-                    write(scrollback.rows.iter(), writer, state)?;
+                    write(scrollback.rows.iter(), writer, state, hyperlinks)?;
                 }
-                write(self.rows.iter(), writer, state)
+                write(self.rows.iter(), writer, state, hyperlinks)
             }
             crate::capture::BasicFormattedCaptureRange::Visible => write(
                 self.visible_rows(),
                 writer,
                 &mut crate::capture::BasicFormattedCaptureState::new(),
+                hyperlinks,
             ),
         }
     }
@@ -368,6 +384,8 @@ impl Grid {
         contents: &mut String,
         prev: &Self,
         mut prev_attrs: crate::attrs::Attrs,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
+        prev_hyperlinks: &crate::hyperlink::HyperlinkTable,
     ) -> crate::attrs::Attrs {
         let mut prev_pos = prev.pos;
         let mut wrapping = false;
@@ -388,17 +406,20 @@ impl Grid {
                 prev_wrapping,
                 prev_pos,
                 prev_attrs,
+                hyperlinks,
+                prev_hyperlinks,
             );
             prev_pos = new_pos;
             prev_attrs = new_attrs;
-            wrapping = row.wrapped();
-            prev_wrapping = prev_row.wrapped();
+            wrapping = row.wrapped() && row.cols() <= self.size.cols();
+            prev_wrapping = prev_row.wrapped() && prev_row.cols() <= prev.size.cols();
         }
 
         self.write_cursor_position_formatted(
             contents,
             Some(prev_pos),
             Some(prev_attrs),
+            hyperlinks,
         );
 
         prev_attrs
@@ -409,6 +430,7 @@ impl Grid {
         contents: &mut String,
         prev_pos: Option<Pos>,
         prev_attrs: Option<crate::attrs::Attrs>,
+        hyperlinks: &crate::hyperlink::HyperlinkTable,
     ) {
         let prev_attrs = prev_attrs.unwrap_or_default();
         // writing a character to the last column of a row doesn't wrap the
@@ -445,9 +467,10 @@ impl Grid {
                 } else {
                     crate::term::MoveTo::new(pos).write_buf(contents);
                 }
-                cell.attrs().write_escape_code_diff(contents, &prev_attrs);
+                cell.attrs()
+                    .write_escape_code_diff(contents, &prev_attrs, hyperlinks);
                 contents.push_str(cell.contents());
-                prev_attrs.write_escape_code_diff(contents, cell.attrs());
+                prev_attrs.write_escape_code_diff(contents, cell.attrs(), hyperlinks);
             } else {
                 // if the cell doesn't have contents, we can't have gotten
                 // here by drawing a character in the last column. this means
@@ -492,11 +515,13 @@ impl Grid {
                                 cell.attrs().write_escape_code_diff(
                                     contents,
                                     &prev_attrs,
+                                    hyperlinks,
                                 );
                                 contents.push_str(cell.contents());
                                 prev_attrs.write_escape_code_diff(
                                     contents,
                                     cell.attrs(),
+                                    hyperlinks,
                                 );
                             }
                         } else {
@@ -504,11 +529,13 @@ impl Grid {
                             cell.attrs().write_escape_code_diff(
                                 contents,
                                 &prev_attrs,
+                                hyperlinks,
                             );
                             contents.push_str(cell.contents());
                             prev_attrs.write_escape_code_diff(
                                 contents,
                                 cell.attrs(),
+                                hyperlinks,
                             );
                         }
                         contents.push_str(
@@ -536,6 +563,11 @@ impl Grid {
                     } else {
                         crate::term::MoveTo::new(pos).write_buf(contents);
                     }
+                    let mut tmp_attrs = prev_attrs;
+                    if tmp_attrs.hyperlink != crate::attrs::HyperlinkId::NONE {
+                        crate::term::CloseHyperlink.write_buf(contents);
+                        tmp_attrs.hyperlink = crate::attrs::HyperlinkId::NONE;
+                    }
                     contents.push(' ');
                     // we know that the cell has no contents, but it still may
                     // have drawing attributes (background color, etc)
@@ -546,13 +578,13 @@ impl Grid {
                         .unwrap();
                     end_cell
                         .attrs()
-                        .write_escape_code_diff(contents, &prev_attrs);
+                        .write_escape_code_diff(contents, &tmp_attrs, hyperlinks);
                     crate::term::SaveCursor.write_buf(contents);
                     crate::term::Backspace.write_buf(contents);
                     crate::term::EraseChar::new(1).write_buf(contents);
                     crate::term::RestoreCursor.write_buf(contents);
                     prev_attrs
-                        .write_escape_code_diff(contents, end_cell.attrs());
+                        .write_escape_code_diff(contents, end_cell.attrs(), hyperlinks);
                 }
             }
         } else if let Some(prev_pos) = prev_pos {

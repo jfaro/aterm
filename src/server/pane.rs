@@ -398,14 +398,17 @@ fn history_view(screen: &vt100::Screen, history: &History, scrollback: usize) ->
     let mut flow = false;
     for i in 0..from_history {
         let (line, wrapped) = history.line(first + i);
-        let (text, width) = history::clip(line, cols);
+        let clipped = history::clip(line, cols);
         if !flow {
             let _ = write!(out, "\x1b[{};1H", i + 1);
         }
         out.push_str("\x1b[m");
-        out.push_str(text);
+        out.push_str(clipped.text);
+        if clipped.unclosed_hyperlink {
+            out.push_str("\x1b]8;;\x1b\\");
+        }
         // A row cut short by a narrower pane no longer continues into the next.
-        flow = wrapped && width == cols && text.len() == line.len();
+        flow = wrapped && clipped.width == cols && clipped.text.len() == line.len();
     }
     // vt100 draws a row that continues a wrap without moving the cursor first,
     // except the top row, which it draws as if nothing came before it. That only
@@ -423,7 +426,7 @@ fn history_view(screen: &vt100::Screen, history: &History, scrollback: usize) ->
         out.push_str(&row);
         flow = screen.row_wrapped(r as u16);
     }
-    out.push_str("\x1b[m");
+    out.push_str("\x1b[m\x1b]8;;\x1b\\");
     out.push_str(&screen.input_mode_formatted());
     out
 }
@@ -652,7 +655,7 @@ mod tests {
         let mut out = String::new();
         for i in 0..lines {
             let word = ["pane", "scrollback", "row", "cell", "agent", "build"][next(6) as usize];
-            match next(12) {
+            match next(14) {
                 0 => out.push_str(&format!("{word} {i} plain text")),
                 // Left on: colors the next lines too until a later reset.
                 1 => out.push_str(&format!("\x1b[31m{word} red and left on")),
@@ -670,6 +673,22 @@ mod tests {
                 8 => out.push_str(&format!("\t{word}\t\x1b[0m{i}")),
                 9 => out.push_str(&"=".repeat(cols)),
                 10 => {}
+                11 => out.push_str(&format!(
+                    "\x1b]8;id=sgr{i};https://example.com/{word};n={i}\x1b\\\x1b[1;34m{word}\x1b[0m link\x1b]8;;\x1b\\ tail"
+                )),
+                12 => {
+                    let len = cols + 1 + next(cols as u64) as usize;
+                    let text: String = (0..len).map(|j| (b'a' + (j % 26) as u8) as char).collect();
+                    if i.is_multiple_of(2) {
+                        out.push_str(&format!(
+                            "\x1b]8;id=wrap{i};https://example.com/wrap/{i}\x1b\\\x1b[32m{text}\x1b]8;;\x1b\\\x1b[0m"
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "\x1b]8;;https://example.com/auto/{i}\x1b\\{text}\x1b]8;;\x1b\\"
+                        ));
+                    }
+                }
                 _ => out.push_str(&format!("\x1b[0m    {word} indented")),
             }
             out.push_str("\r\n");
@@ -702,13 +721,8 @@ mod tests {
     }
 
     /// Draws both sides' `pane.read` bytes the way the client does, on a fresh
-    /// parser, and compares every cell and soft-wrap flag at each offset.
-    fn assert_history_views_match(
-        terminal: &Terminal,
-        reference: &mut vt100::Parser,
-        step: usize,
-        ignore_truncated_ref_wraps: bool,
-    ) {
+    /// parser, and compares every cell, hyperlink, and soft-wrap flag at each offset.
+    fn assert_history_views_match(terminal: &Terminal, reference: &mut vt100::Parser, step: usize) {
         let (rows, cols) = reference.screen().size();
         reference.screen_mut().set_scrollback(usize::MAX);
         let max = reference.screen().scrollback();
@@ -733,11 +747,7 @@ mod tests {
             let got = draw(&snapshot.ansi);
             let (want, got) = (want.screen(), got.screen());
             for row in 0..rows.get() {
-                if want.row_wrapped(row) != got.row_wrapped(row)
-                    && !(ignore_truncated_ref_wraps
-                        && want.row_wrapped(row)
-                        && !got.row_wrapped(row))
-                {
+                if want.row_wrapped(row) != got.row_wrapped(row) {
                     diffs.push(format!(
                         "offset {k} row {row}: wrapped {}",
                         want.row_wrapped(row)
@@ -746,6 +756,8 @@ mod tests {
                 for col in 0..cols.get() {
                     let (a, b) = (want.cell(row, col).unwrap(), got.cell(row, col).unwrap());
                     let blank = |c: &vt100::Cell| c.contents().trim().is_empty();
+                    let want_link = want.hyperlink(row, col);
+                    let got_link = got.hyperlink(row, col);
                     // On a blank cell only the background, inverse and underline show.
                     let same = blank(a) == blank(b)
                         && (blank(a) || a.contents() == b.contents())
@@ -757,10 +769,11 @@ mod tests {
                                 && a.bold() == b.bold()
                                 && a.dim() == b.dim()
                                 && a.italic() == b.italic()))
-                        && a.is_wide() == b.is_wide();
+                        && a.is_wide() == b.is_wide()
+                        && want_link == got_link;
                     if !same {
                         diffs.push(format!(
-                            "offset {k} row {row} col {col}: want {a:?} got {b:?}"
+                            "offset {k} row {row} col {col}: want {a:?} ({want_link:?}) got {b:?} ({got_link:?})"
                         ));
                     }
                 }
@@ -784,7 +797,7 @@ mod tests {
             &mut reference,
             &mixed_output(300, rows.into(), cols.into()),
         );
-        assert_history_views_match(&terminal, &mut reference, 1, false);
+        assert_history_views_match(&terminal, &mut reference, 1);
     }
 
     #[test]
@@ -797,7 +810,7 @@ mod tests {
             &mut reference,
             &mixed_output(10_500, rows.into(), cols.into()),
         );
-        assert_history_views_match(&terminal, &mut reference, 37, false);
+        assert_history_views_match(&terminal, &mut reference, 37);
     }
 
     #[test]
@@ -819,8 +832,80 @@ mod tests {
             &mut reference,
             &mixed_output(50, rows.into(), 25),
         );
-        // Upstream vt100 0.18.1 leaves `wrapped` set when serializing narrowed scrollback rows.
-        assert_history_views_match(&terminal, &mut reference, 1, true);
+        assert_history_views_match(&terminal, &mut reference, 1);
+    }
+
+    /// Verifies that wrapped OSC 8 hyperlinks survive history scrolling and narrow clipping without bleed.
+    #[test]
+    fn history_preserves_wrapped_osc8_hyperlinks_and_clips_without_bleed() {
+        let terminal = Terminal::new(3, 12);
+        terminal.process(
+            b"\x1b]8;id=w1;https://wrap.example/path;a=1\x1b\\abcdefghijklmno\x1b]8;;\x1b\\\r\n\
+              \x1b]8;;https://auto.example\x1b\\123456789012345\x1b]8;;\x1b\\\r\n\
+              plain row\r\n\
+              live 1\r\n\
+              live 2\r\n\
+              live 3",
+        );
+
+        let full = terminal.ansi(5);
+        assert_eq!(full.scrollback, 5);
+        let mut wide = vt100::Parser::new(crate::non_zero(3), crate::non_zero(12), 0);
+        wide.process(&full.ansi);
+        let wide_screen = wide.screen();
+        assert_eq!(wide_screen.active_hyperlink(), None);
+        assert!(wide_screen.row_wrapped(0));
+        let explicit = vt100::Hyperlink::new("w1", "https://wrap.example/path;a=1");
+        for col in 0..12 {
+            assert_eq!(wide_screen.hyperlink(0, col), Some(&explicit));
+        }
+        for col in 0..3 {
+            assert_eq!(wide_screen.hyperlink(1, col), Some(&explicit));
+        }
+        assert_eq!(wide_screen.hyperlink(1, 3), None);
+
+        let mid = terminal.ansi(3);
+        let mut wide_mid = vt100::Parser::new(crate::non_zero(3), crate::non_zero(12), 0);
+        wide_mid.process(&mid.ansi);
+        let mid_screen = wide_mid.screen();
+        assert_eq!(mid_screen.active_hyperlink(), None);
+        assert!(mid_screen.row_wrapped(0));
+        let auto_link = mid_screen
+            .hyperlink(0, 0)
+            .expect("synthesized link")
+            .clone();
+        assert_eq!(auto_link.uri(), "https://auto.example");
+        assert!(!auto_link.id().is_empty());
+        for col in 0..12 {
+            assert_eq!(mid_screen.hyperlink(0, col), Some(&auto_link));
+        }
+        for col in 0..3 {
+            assert_eq!(mid_screen.hyperlink(1, col), Some(&auto_link));
+        }
+        assert_eq!(mid_screen.hyperlink(1, 3), None);
+        for col in 0..12 {
+            assert_eq!(mid_screen.hyperlink(2, col), None);
+        }
+
+        terminal.resize(3, 6);
+        let narrowed = terminal.ansi(3);
+        let mut narrow = vt100::Parser::new(crate::non_zero(3), crate::non_zero(6), 0);
+        narrow.process(&narrowed.ansi);
+        let narrow_screen = narrow.screen();
+        assert_eq!(narrow_screen.active_hyperlink(), None);
+        assert!(!narrow_screen.row_wrapped(0));
+        for col in 0..6 {
+            assert_eq!(narrow_screen.hyperlink(0, col), Some(&auto_link));
+        }
+        for col in 0..3 {
+            assert_eq!(narrow_screen.hyperlink(1, col), Some(&auto_link));
+        }
+        for col in 3..6 {
+            assert_eq!(narrow_screen.hyperlink(1, col), None);
+        }
+        for col in 0..6 {
+            assert_eq!(narrow_screen.hyperlink(2, col), None);
+        }
     }
 
     /// vt100 0.16 drew a soft-wrapped history row that is now narrower than the
