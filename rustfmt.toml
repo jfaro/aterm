@@ -1,3 +1,4 @@
 imports_granularity = "Item"
 max_width = 100
 comment_width = 100
+ignore = ["crates/vt100"]
