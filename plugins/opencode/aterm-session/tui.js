@@ -29,8 +29,6 @@ const BOOL_FLAGS = new Set([
 const FALSE_VALUES = new Set(["false", "no", "off", "0", "n"])
 const BOOL_VALUES = new Set(["true", "yes", "on", "1", "y", ...FALSE_VALUES])
 const STATUS_EVENTS = [
-  "session.created",
-  "session.deleted",
   "session.renamed",
   "session.execution.started",
   "session.execution.succeeded",
@@ -108,9 +106,8 @@ function sanitizeLaunchArgs(argv) {
   return out
 }
 
-function sessionStatus(api, sessionId) {
+function sessionStatus(api, sessionId, rootId) {
   if (!sessionId) return "idle"
-  const rootId = api.data.session.root?.(sessionId) ?? sessionId
   const family = api.data.session.family?.(rootId) ?? []
   const ids = [...new Set([sessionId, rootId, ...family])]
   for (const id of ids) {
@@ -122,7 +119,9 @@ function sessionStatus(api, sessionId) {
     if (api.data.session.status?.(id) === "running") return "working"
   }
   const jobs = api.data.job?.list?.(rootId) ?? []
-  if (jobs.some((job) => job?.status === "running")) return "working"
+  if (jobs.some((job) => job.status === "running" && (job.kind !== "shell" || job.sessionID !== rootId))) {
+    return "working"
+  }
   return "idle"
 }
 
@@ -138,9 +137,8 @@ export default {
 
     const launchArgs = sanitizeLaunchArgs(process.argv.slice(2))
     let lastSessionId = null
-    let syncedRootId = null
     let published = ""
-    let publishedSessionId = null
+    let publishedRootId = null
     let publishedStatus = null
     let idleTimer = null
     let failed = false
@@ -167,16 +165,13 @@ export default {
               ? null
               : (route.data?.sessionID ?? lastSessionId)
         const rootId = sessionId ? (api.data.session.root?.(sessionId) ?? sessionId) : null
-        if (rootId && rootId !== syncedRootId) {
-          syncedRootId = rootId
-          Promise.resolve(api.data.job?.sync?.(rootId)).catch(() => {})
-        }
-        const status = sessionStatus(api, sessionId)
+        let status = sessionStatus(api, sessionId, rootId)
         if (
           status === "idle" &&
           !allowIdle &&
           publishedStatus === "working" &&
-          sessionId === publishedSessionId
+          rootId !== null &&
+          rootId === publishedRootId
         ) {
           if (idleTimer === null) {
             idleTimer = setTimeout(() => {
@@ -184,9 +179,10 @@ export default {
               runPublish(true)
             }, IDLE_SETTLE_MS)
           }
-          return
+          status = "working"
+        } else {
+          clearIdleTimer()
         }
-        clearIdleTimer()
         const title = sessionId ? api.data.session.get(sessionId)?.title : undefined
         const entry = JSON.stringify({
           sessionId,
@@ -199,7 +195,7 @@ export default {
         writeFileSync(`${file}.tmp`, entry)
         renameSync(`${file}.tmp`, file)
         published = entry
-        publishedSessionId = sessionId
+        publishedRootId = rootId
         publishedStatus = status
       } catch (error) {
         if (failed) return

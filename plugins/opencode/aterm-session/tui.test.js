@@ -13,26 +13,21 @@ function createHarness({
   route = { type: "session", sessionID: "ses_root" },
   rootById = {},
   familyByRoot = {},
-  titles = {},
   statuses = {},
   permissions = {},
-  forms = {},
   jobsByRoot = {},
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "aterm-session-test-"))
   const socket = join(dir, "aterm.sock")
   const sidecar = join(`${socket}.opencode`, `${process.pid}.json`)
   const listeners = new Map()
-  const syncedJobs = []
 
   const state = {
     route,
     rootById: { ...rootById },
     familyByRoot: { ...familyByRoot },
-    titles: { ...titles },
     statuses: { ...statuses },
     permissions: { ...permissions },
-    forms: { ...forms },
     jobsByRoot: { ...jobsByRoot },
   }
 
@@ -52,19 +47,15 @@ function createHarness({
         return () => set.delete(fn)
       },
       session: {
-        get: (id) => (state.titles[id] !== undefined ? { title: state.titles[id] } : undefined),
+        get: () => undefined,
         root: (id) => state.rootById[id] ?? id,
         family: (rootId) => state.familyByRoot[rootId] ?? [rootId],
         status: (id) => state.statuses[id] ?? "idle",
         permission: { list: (id) => state.permissions[id] ?? [] },
-        form: { list: (id) => state.forms[id] ?? [] },
+        form: { list: () => [] },
       },
       job: {
         list: (rootId) => state.jobsByRoot[rootId] ?? [],
-        sync: (rootId) => {
-          syncedJobs.push(rootId)
-          return Promise.resolve()
-        },
       },
     },
   }
@@ -74,7 +65,6 @@ function createHarness({
 
   return {
     state,
-    syncedJobs,
     emit(event, payload = {}) {
       for (const fn of listeners.get(event) ?? []) fn(payload)
     },
@@ -108,7 +98,7 @@ describe("aterm-session status reporting", () => {
     }
   })
 
-  it("reports working while a background shell or codemode job is running", async () => {
+  it("reports idle when only a root-owned background shell job is running", async () => {
     const h = createHarness({
       statuses: { ses_root: "idle" },
       jobsByRoot: {
@@ -117,8 +107,39 @@ describe("aterm-session status reporting", () => {
     })
     const stop = await h.start()
     try {
+      assert.equal(h.read().status, "idle")
+    } finally {
+      stop()
+    }
+  })
+
+  it("reports working while a child-owned background shell job is running", async () => {
+    const h = createHarness({
+      familyByRoot: { ses_root: ["ses_root", "ses_child"] },
+      rootById: { ses_child: "ses_root" },
+      statuses: { ses_root: "idle", ses_child: "idle" },
+      jobsByRoot: {
+        ses_root: [{ id: "sh_1", kind: "shell", status: "running", sessionID: "ses_child" }],
+      },
+    })
+    const stop = await h.start()
+    try {
       assert.equal(h.read().status, "working")
-      assert.deepEqual(h.syncedJobs, ["ses_root"])
+    } finally {
+      stop()
+    }
+  })
+
+  it("reports working while a non-shell background job is running", async () => {
+    const h = createHarness({
+      statuses: { ses_root: "idle" },
+      jobsByRoot: {
+        ses_root: [{ id: "cm_1", kind: "codemode", status: "running", sessionID: "ses_root" }],
+      },
+    })
+    const stop = await h.start()
+    try {
+      assert.equal(h.read().status, "working")
     } finally {
       stop()
     }
@@ -143,29 +164,56 @@ describe("aterm-session status reporting", () => {
     const h = createHarness({
       statuses: { ses_root: "idle" },
       jobsByRoot: {
-        ses_root: [{ id: "sh_1", kind: "shell", status: "running", sessionID: "ses_root" }],
+        ses_root: [{ id: "cm_1", kind: "codemode", status: "running", sessionID: "ses_root" }],
       },
     })
     const stop = await h.start()
     try {
       assert.equal(h.read().status, "working")
 
-      // Job completes before OpenCode wakes the parent with <background-result>.
       h.state.jobsByRoot.ses_root = []
-      h.emit("experimental.job.updated", { data: { info: { id: "sh_1", status: "completed" } } })
+      h.emit("experimental.job.updated", { data: { info: { id: "cm_1", status: "completed" } } })
       assert.equal(h.read().status, "working")
 
       await sleep(80)
+      assert.equal(h.read().status, "working")
       h.state.statuses.ses_root = "running"
       h.emit("session.execution.started", { data: { sessionID: "ses_root" } })
       assert.equal(h.read().status, "working")
 
-      // After the parent finishes with no remaining work, status settles to idle.
+      await sleep(250)
       h.state.statuses.ses_root = "idle"
       h.emit("session.execution.succeeded", { data: { sessionID: "ses_root" } })
       assert.equal(h.read().status, "working")
 
-      await sleep(500)
+      await sleep(200)
+      assert.equal(h.read().status, "working")
+
+      await sleep(250)
+      assert.equal(h.read().status, "idle")
+    } finally {
+      stop()
+    }
+  })
+
+  it("keeps working across child-to-root navigation during handover", async () => {
+    const h = createHarness({
+      route: { type: "session", sessionID: "ses_child" },
+      familyByRoot: { ses_root: ["ses_root", "ses_child"] },
+      rootById: { ses_child: "ses_root" },
+      statuses: { ses_root: "idle", ses_child: "running" },
+    })
+    const stop = await h.start()
+    try {
+      assert.equal(h.read().status, "working")
+
+      h.state.statuses.ses_child = "idle"
+      h.state.route = { type: "session", sessionID: "ses_root" }
+      h.emit("session.execution.succeeded", { data: { sessionID: "ses_child" } })
+      assert.equal(h.read().sessionId, "ses_root")
+      assert.equal(h.read().status, "working")
+
+      await sleep(450)
       assert.equal(h.read().status, "idle")
     } finally {
       stop()
