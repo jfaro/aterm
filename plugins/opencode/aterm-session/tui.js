@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:f
 import { isAbsolute, join } from "node:path"
 
 const POLL_MS = 500
+// OpenCode emits `experimental.job.updated` (completed) before waking the parent
+// with `<background-result>`, so delay same-session `working -> idle` slightly.
+const IDLE_SETTLE_MS = 400
 const DEFAULT_TITLE = /^(New|Child) session - \d{4}-\d{2}-\d{2}T/
 const SKIP_VALUE_FLAGS = new Set(["prompt", "session", "log-level", "completions"])
 const BOOL_FLAGS = new Set([
@@ -26,11 +29,14 @@ const BOOL_FLAGS = new Set([
 const FALSE_VALUES = new Set(["false", "no", "off", "0", "n"])
 const BOOL_VALUES = new Set(["true", "yes", "on", "1", "y", ...FALSE_VALUES])
 const STATUS_EVENTS = [
+  "session.created",
+  "session.deleted",
   "session.renamed",
   "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
+  "experimental.job.updated",
   "permission.asked",
   "permission.replied",
   "form.created",
@@ -112,7 +118,12 @@ function sessionStatus(api, sessionId) {
     const forms = api.data.session.form?.list(id) ?? []
     if (perms.length > 0 || forms.length > 0) return "blocked"
   }
-  return api.data.session.status?.(sessionId) === "running" ? "working" : "idle"
+  for (const id of ids) {
+    if (api.data.session.status?.(id) === "running") return "working"
+  }
+  const jobs = api.data.job?.list?.(rootId) ?? []
+  if (jobs.some((job) => job?.status === "running")) return "working"
+  return "idle"
 }
 
 export default {
@@ -127,9 +138,21 @@ export default {
 
     const launchArgs = sanitizeLaunchArgs(process.argv.slice(2))
     let lastSessionId = null
+    let syncedRootId = null
     let published = ""
+    let publishedSessionId = null
+    let publishedStatus = null
+    let idleTimer = null
     let failed = false
-    const publish = () => {
+
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer)
+        idleTimer = null
+      }
+    }
+
+    const runPublish = (allowIdle) => {
       try {
         const route = api.ui.router.current()
         if (route.type === "session") {
@@ -143,18 +166,41 @@ export default {
             : route.type === "home"
               ? null
               : (route.data?.sessionID ?? lastSessionId)
+        const rootId = sessionId ? (api.data.session.root?.(sessionId) ?? sessionId) : null
+        if (rootId && rootId !== syncedRootId) {
+          syncedRootId = rootId
+          Promise.resolve(api.data.job?.sync?.(rootId)).catch(() => {})
+        }
+        const status = sessionStatus(api, sessionId)
+        if (
+          status === "idle" &&
+          !allowIdle &&
+          publishedStatus === "working" &&
+          sessionId === publishedSessionId
+        ) {
+          if (idleTimer === null) {
+            idleTimer = setTimeout(() => {
+              idleTimer = null
+              runPublish(true)
+            }, IDLE_SETTLE_MS)
+          }
+          return
+        }
+        clearIdleTimer()
         const title = sessionId ? api.data.session.get(sessionId)?.title : undefined
         const entry = JSON.stringify({
           sessionId,
           title: title && !DEFAULT_TITLE.test(title) ? title : null,
           args: launchArgs,
-          status: sessionStatus(api, sessionId),
+          status,
         })
         if (entry === published && existsSync(file)) return
         mkdirSync(dir, { recursive: true, mode: 0o700 })
         writeFileSync(`${file}.tmp`, entry)
         renameSync(`${file}.tmp`, file)
         published = entry
+        publishedSessionId = sessionId
+        publishedStatus = status
       } catch (error) {
         if (failed) return
         failed = true
@@ -162,6 +208,7 @@ export default {
       }
     }
 
+    const publish = () => runPublish(false)
     const remove = () => rmSync(file, { force: true })
     process.on("exit", remove)
     const unsubs = STATUS_EVENTS.map((event) => api.data.on?.(event, publish)).filter(Boolean)
@@ -169,6 +216,7 @@ export default {
     publish()
 
     return () => {
+      clearIdleTimer()
       clearInterval(timer)
       for (const unsub of unsubs) unsub()
       process.off("exit", remove)
