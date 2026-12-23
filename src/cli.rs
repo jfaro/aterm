@@ -277,7 +277,7 @@ pub async fn run(command: Command) -> Result<()> {
                     timeout,
                 },
         } => {
-            let (conn, _) = Connection::connect_or_spawn().await?;
+            let (conn, _) = Connection::connect().await?;
             let timeout_ms = timeout.map(|secs| (secs * 1000.0) as u64);
             let info: PaneInfo = conn
                 .call_as(
@@ -293,7 +293,7 @@ pub async fn run(command: Command) -> Result<()> {
             Ok(())
         }
         Command::Events => {
-            let (conn, mut events) = Connection::connect_or_spawn().await?;
+            let (conn, mut events) = Connection::connect().await?;
             conn.call(methods::EVENTS_SUBSCRIBE, ()).await?;
             while let Some(event) = events.recv().await {
                 println!("{}", serde_json::to_string(&event)?);
@@ -314,17 +314,17 @@ async fn handle_server_command(action: Option<ServerAction>, fresh: bool) -> Res
 }
 
 async fn handle_pane_command(action: PaneAction) -> Result<()> {
-    let (conn, _) = Connection::connect_or_spawn().await?;
+    let (conn, _) = Connection::connect().await?;
     pane(&conn, action).await
 }
 
 async fn handle_folder_command(action: FolderAction) -> Result<()> {
-    let (conn, _) = Connection::connect_or_spawn().await?;
+    let (conn, _) = Connection::connect().await?;
     folder(&conn, action).await
 }
 
 async fn handle_client_command(action: ClientAction) -> Result<()> {
-    let (conn, _) = Connection::connect_or_spawn().await?;
+    let (conn, _) = Connection::connect().await?;
     match action {
         ClientAction::List { json } => {
             let clients: Vec<ClientInfo> = conn.call_as(methods::CLIENT_LIST, ()).await?;

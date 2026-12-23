@@ -148,10 +148,12 @@ fn spawn_server_daemon() -> Result<()> {
         .arg("server")
         .current_dir("/")
         .env("ATERM_SOCKET", paths::socket_path())
-        .env("ATERM_SESSION_FILE", paths::session_path())
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
+    if std::env::var_os("ATERM_SESSION_FILE").is_some() {
+        command.env("ATERM_SESSION_FILE", paths::session_path());
+    }
     // SAFETY: setsid is async-signal-safe, as required between fork and exec.
     unsafe {
         command.pre_exec(|| {

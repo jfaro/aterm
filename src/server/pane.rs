@@ -493,6 +493,7 @@ impl PaneRuntime {
         command.env("TERM", "xterm-256color");
         command.env("ATERM_PANE", spec.id.to_string());
         command.env("ATERM_SOCKET", &spec.socket);
+        command.env_remove("ATERM_SESSION_FILE");
 
         let child = pty
             .slave
