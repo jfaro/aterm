@@ -450,6 +450,7 @@ impl App {
             return None;
         }
         self.copy_to_clipboard(&text);
+        None
     }
 
     /// Sends `text` to the outer terminal's clipboard via OSC 52 and shows a toast.
@@ -467,7 +468,6 @@ impl App {
             }
             Err(err) => self.view.message = Some(format!("copy failed: {err}")),
         }
-        None
     }
 
     /// Routes the wheel over the pane the way a terminal would: to the program
