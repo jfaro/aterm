@@ -3,7 +3,8 @@
 
 Starts an isolated server (its own socket and session file under /tmp), opens 10
 panes at 77x205 that replay gen.py output (48,800 scrollback lines in total),
-archives 3, closes 3, and prints the server's RSS after each step.
+marks 3 seen, archives those 3, closes 3 more, and prints the server's RSS
+after each step.
 
 Usage: run.py [--runs N] [--max-loaded-mib MIB] [--footprint-dir DIR] ATERM_BINARY
 """
@@ -23,7 +24,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROWS, COLS = 77, 205
 PANE_LINES = [10_000, 10_000, 10_000, 10_000, 3_000, 2_000, 1_500, 1_200, 700, 400]
-STAGES = ["idle", "loaded", "archived", "closed"]
+STAGES = ["idle", "loaded", "seen", "archived", "closed"]
 
 
 def rss_mib(pid):
@@ -138,7 +139,12 @@ def run_once(binary, data, footprint_dir, run):
         save_footprint(pid, footprint_dir, f"run{run}-loaded")
 
         for p in panes[1:4]:
-            server.call("pane.set_archived", pane=p, archived=True)
+            server.call("pane.set_seen", pane=p, seen=True)
+        time.sleep(0.5)
+        rss["seen"] = rss_mib(pid)
+
+        for p in panes[1:4]:
+            server.call("pane.archive", pane=p)
         time.sleep(0.5)
         rss["archived"] = rss_mib(pid)
 
