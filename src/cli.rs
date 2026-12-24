@@ -13,6 +13,7 @@ use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
+use crate::protocol::PaneState;
 use crate::protocol::methods;
 use crate::protocol::params::CreatePaneParams;
 use crate::protocol::params::FolderNameParams;
@@ -26,7 +27,8 @@ use crate::protocol::params::RenameFolderParams;
 use crate::protocol::params::RenamePaneParams;
 use crate::protocol::params::SendKeysParams;
 use crate::protocol::params::SendTextParams;
-use crate::protocol::params::SetArchivedParams;
+use crate::protocol::params::SetSeenParams;
+use crate::protocol::params::UnarchivePaneParams;
 use crate::protocol::params::WaitParams;
 use crate::rpc::Connection;
 
@@ -151,18 +153,34 @@ pub enum PaneAction {
         name: Option<String>,
     },
 
-    /// Archive a pane you're done with for now but want to keep open: its
-    /// idle agent shows a grey moon instead of green. Undone when the agent
-    /// next starts working.
+    /// Mark a live pane as seen: its idle green dot becomes a gray `○` until
+    /// the agent starts working again.
+    Seen {
+        /// Pane to mark seen.
+        pane: PaneId,
+    },
+
+    /// Clear a live pane's seen state.
+    Unseen {
+        /// Pane to mark active.
+        pane: PaneId,
+    },
+
+    /// Archive a pane: stop its process and PTY while keeping metadata to
+    /// resume it later.
     Archive {
         /// Pane to archive.
         pane: PaneId,
     },
 
-    /// Unarchive a pane.
+    /// Resume an archived pane (or reopen it as a plain shell with `--shell`).
     Unarchive {
-        /// Pane to unarchive.
+        /// Pane to resume.
         pane: PaneId,
+
+        /// Open a plain shell instead of resuming the saved agent/command.
+        #[arg(long)]
+        shell: bool,
     },
 
     /// Move a pane to another position in the sidebar.
@@ -413,25 +431,21 @@ async fn pane(conn: &Arc<Connection>, action: PaneAction) -> Result<()> {
             conn.call(methods::PANE_SEND_KEYS, SendKeysParams { pane, keys })
                 .await?;
         }
-        PaneAction::Archive { pane } => {
-            conn.call(
-                methods::PANE_SET_ARCHIVED,
-                SetArchivedParams {
-                    pane,
-                    archived: true,
-                },
-            )
-            .await?;
+        PaneAction::Seen { pane } => {
+            conn.call(methods::PANE_SET_SEEN, SetSeenParams { pane, seen: true })
+                .await?;
         }
-        PaneAction::Unarchive { pane } => {
-            conn.call(
-                methods::PANE_SET_ARCHIVED,
-                SetArchivedParams {
-                    pane,
-                    archived: false,
-                },
-            )
-            .await?;
+        PaneAction::Unseen { pane } => {
+            conn.call(methods::PANE_SET_SEEN, SetSeenParams { pane, seen: false })
+                .await?;
+        }
+        PaneAction::Archive { pane } => {
+            conn.call(methods::PANE_ARCHIVE, PaneParams { pane })
+                .await?;
+        }
+        PaneAction::Unarchive { pane, shell } => {
+            conn.call(methods::PANE_UNARCHIVE, UnarchivePaneParams { pane, shell })
+                .await?;
         }
         PaneAction::Rename { pane, name } => {
             conn.call(methods::PANE_RENAME, RenamePaneParams { pane, name })
@@ -508,10 +522,10 @@ fn print_pane_table(panes: &[PaneInfo]) {
     for pane in panes {
         let status = serde_json::to_value(pane.status).ok();
         let status = status.as_ref().and_then(Value::as_str).unwrap_or("?");
-        let status = if pane.archived {
-            format!("{status} (archived)")
-        } else {
-            status.to_owned()
+        let status = match pane.state {
+            PaneState::Archived => "archived".to_owned(),
+            PaneState::Seen => format!("{status} (seen)"),
+            PaneState::Active => status.to_owned(),
         };
         let folder = pane
             .folder
