@@ -1,0 +1,18 @@
+[package]
+name = "vt100"
+version = "0.18.1"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Jesse Luehrs <doy@tozt.net>"]
+description = "Library for parsing terminal data (vendored with OSC 8 hyperlink support)"
+license = "MIT"
+publish = false
+
+[features]
+default = ["std"]
+std = ["vte/std"]
+
+[dependencies]
+itoa = "1.0.18"
+unicode-width = "0.2.2"
+vte = { version = "0.15.0", default-features = false }
