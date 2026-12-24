@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -29,6 +30,16 @@ use super::tabs::TabScanner;
 use crate::protocol::PaneId;
 
 const SCROLLBACK_LINES: usize = 10_000;
+
+/// How long [`PaneRuntime::drop`] waits after `SIGHUP`/`SIGTERM` before
+/// escalating to `SIGKILL`.
+const GRACEFUL_KILL_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// Bounded wait after `SIGKILL` so the child and its process group are reaped
+/// before archive returns.
+const FORCE_KILL_WAIT: Duration = Duration::from_millis(200);
+
+const KILL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub type PtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
@@ -462,6 +473,8 @@ pub struct PaneRuntime {
     writer: PtyWriter,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
+    exited: bool,
+    terminated: bool,
 }
 
 impl PaneRuntime {
@@ -508,6 +521,8 @@ impl PaneRuntime {
             writer,
             master: pty.master,
             child,
+            exited: false,
+            terminated: false,
         })
     }
 
@@ -539,17 +554,160 @@ impl PaneRuntime {
 
     /// Exit code once the child has exited, without blocking.
     pub fn try_exit_code(&mut self) -> Option<u32> {
-        self.child
+        let code = self
+            .child
             .try_wait()
             .ok()
             .flatten()
-            .map(|status| status.exit_code())
+            .map(|status| status.exit_code());
+        if code.is_some() {
+            self.exited = true;
+        }
+        code
     }
+
+    /// Terminates every runtime concurrently under a single graceful/force
+    /// timeout window so stopping multiple stubborn panes does not serialize waits.
+    pub fn terminate_all(mut runtimes: Vec<Self>) {
+        Self::terminate_slice(&mut runtimes);
+    }
+
+    fn terminate_slice(runtimes: &mut [Self]) {
+        if runtimes.iter().all(|rt| rt.exited || rt.terminated) {
+            return;
+        }
+
+        let procs = all_pid_pgids();
+        let targets: Vec<(usize, Vec<i32>)> = runtimes
+            .iter()
+            .enumerate()
+            .filter(|(_, rt)| !rt.exited && !rt.terminated)
+            .map(|(idx, rt)| (idx, rt.teardown_pgids(&procs)))
+            .collect();
+
+        for (_, pgids) in &targets {
+            for &pgid in pgids {
+                signal_group(pgid, libc::SIGHUP);
+                signal_group(pgid, libc::SIGTERM);
+            }
+        }
+
+        if !wait_all_until_gone(runtimes, &targets, GRACEFUL_KILL_TIMEOUT) {
+            for (idx, pgids) in &targets {
+                if is_runtime_gone(&mut runtimes[*idx], pgids) {
+                    continue;
+                }
+                for &pgid in pgids {
+                    if group_alive(pgid) {
+                        signal_group(pgid, libc::SIGKILL);
+                    }
+                }
+                if !runtimes[*idx].exited {
+                    let _ = runtimes[*idx].child.kill();
+                }
+            }
+            wait_all_until_gone(runtimes, &targets, FORCE_KILL_WAIT);
+        }
+
+        for (idx, _) in &targets {
+            runtimes[*idx].terminated = true;
+        }
+    }
+
+    fn teardown_pgids(&self, procs: &[(i32, i32)]) -> Vec<i32> {
+        // SAFETY: `getpgrp` has no preconditions and cannot fail.
+        let own_pgid = unsafe { libc::getpgrp() };
+        let child_pid = self
+            .child
+            .process_id()
+            .and_then(|pid| i32::try_from(pid).ok());
+        let mut pgids = Vec::with_capacity(2);
+        let mut push = |candidate: i32| {
+            if candidate > 0 && candidate != own_pgid && !pgids.contains(&candidate) {
+                pgids.push(candidate);
+            }
+        };
+        if let Some(pgid) = self.foreground_pgid() {
+            push(pgid);
+        }
+        if let Some(pid) = child_pid {
+            push(pid);
+            for &(other_pid, other_pgid) in procs {
+                // SAFETY: `getsid` is a read-only syscall; errors return -1.
+                if other_pid > 0 && unsafe { libc::getsid(other_pid) } == pid {
+                    push(other_pgid);
+                }
+            }
+        }
+        pgids
+    }
+}
+
+fn is_runtime_gone(rt: &mut PaneRuntime, pgids: &[i32]) -> bool {
+    if !rt.exited && rt.child.try_wait().ok().flatten().is_some() {
+        rt.exited = true;
+    }
+    rt.exited && pgids.iter().all(|&pgid| !group_alive(pgid))
+}
+
+fn wait_all_until_gone(
+    runtimes: &mut [PaneRuntime],
+    targets: &[(usize, Vec<i32>)],
+    timeout: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if targets
+            .iter()
+            .all(|(idx, pgids)| is_runtime_gone(&mut runtimes[*idx], pgids))
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(KILL_POLL_INTERVAL);
+    }
+}
+
+/// Lists `(pid, pgid)` for live processes visible to `ps`.
+fn all_pid_pgids() -> Vec<(i32, i32)> {
+    let Ok(output) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,pgid="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let pid = parts.next()?.parse::<i32>().ok()?;
+            let pgid = parts.next()?.parse::<i32>().ok()?;
+            Some((pid, pgid))
+        })
+        .collect()
+}
+
+fn signal_group(pgid: i32, signal: libc::c_int) {
+    // SAFETY: caller verified `pgid > 0` and not our own process group.
+    unsafe {
+        libc::kill(-pgid, signal);
+    }
+}
+
+fn group_alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 probes the process group without delivering a signal.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 impl Drop for PaneRuntime {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        Self::terminate_slice(std::slice::from_mut(self));
     }
 }
 

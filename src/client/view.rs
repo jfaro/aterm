@@ -14,6 +14,7 @@ use crate::protocol::FolderId;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
+use crate::protocol::PaneState;
 
 pub const DEFAULT_SIDEBAR_WIDTH: u16 = 28;
 
@@ -228,9 +229,12 @@ impl View {
 
     /// Replaces the pane and folder lists, keeping focus on the same pane and
     /// the selection on the same folder when they still exist. Returns true if
-    /// focus moved.
+    /// focus moved or the focused pane toggled between archived and live.
     pub fn set_panes(&mut self, panes: Vec<PaneInfo>, folders: Vec<FolderInfo>) -> bool {
         let previous = self.focused;
+        let was_archived = self
+            .focused_pane()
+            .is_some_and(|pane| pane.state == PaneState::Archived);
         let fallback = previous.and_then(|id| self.neighbor(id));
         let still_there = previous.is_some_and(|id| panes.iter().any(|p| p.id == id));
         // Offers to clean up a folder that just lost its last pane, however
@@ -262,7 +266,10 @@ impl View {
         if self.selected_folder().is_none() {
             self.selected_folder = None;
         }
-        self.focused != previous
+        let is_archived = self
+            .focused_pane()
+            .is_some_and(|pane| pane.state == PaneState::Archived);
+        self.focused != previous || was_archived != is_archived
     }
 
     /// The group `pane` is shown in: its folder, or the top level if that
@@ -484,9 +491,10 @@ mod tests {
             status_since: 0,
             rule: None,
             folder: None,
-            archived: false,
+            state: PaneState::Active,
             agent_session: None,
             agent_args: None,
+            resume_command: None,
         }
     }
 
@@ -752,5 +760,19 @@ mod tests {
         focus(&mut view, 1);
         close(&mut view, 1);
         assert_eq!(view.focused, Some(3));
+    }
+
+    #[test]
+    fn set_panes_reports_change_when_focused_pane_archives_or_resumes() {
+        let mut view = view_with(&[1, 2]);
+        assert_eq!(view.focused, Some(1));
+
+        let archived_one = PaneInfo {
+            state: PaneState::Archived,
+            ..pane(1)
+        };
+        assert!(view.set_panes(vec![archived_one.clone(), pane(2)], vec![]));
+        assert!(!view.set_panes(vec![archived_one, pane(2)], vec![]));
+        assert!(view.set_panes(vec![pane(1), pane(2)], vec![]));
     }
 }

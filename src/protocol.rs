@@ -48,6 +48,23 @@ pub enum ServerMessage {
     Event(Event),
 }
 
+/// Lifecycle state of a pane.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaneState {
+    /// Running pane showing live status.
+    #[default]
+    Active,
+
+    /// Running pane acknowledged by the user; idle green dot muted until the
+    /// agent starts working again.
+    Seen,
+
+    /// Stopped pane with its process and PTY dropped; metadata is preserved
+    /// for one-keystroke resume.
+    Archived,
+}
+
 /// Runtime facts about a pane, shared by the server and every client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PaneInfo {
@@ -90,11 +107,9 @@ pub struct PaneInfo {
     #[serde(default)]
     pub folder: Option<FolderId>,
 
-    /// Set by the user to archive a pane they're done with for now but keep
-    /// open, so an idle agent stops showing as waiting on them. Cleared once
-    /// the agent starts working again.
+    /// Lifecycle state: live (`active`), live-acknowledged (`seen`), or stopped (`archived`).
     #[serde(default)]
-    pub archived: bool,
+    pub state: PaneState,
 
     /// Agent conversation last seen running in the pane, resumed on restore
     /// so panes sharing a directory each get their own back.
@@ -110,10 +125,14 @@ pub struct PaneInfo {
     /// restore, for agents that report them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_args: Option<Vec<String>>,
+
+    /// Command that resuming an archived pane will run, computed by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_command: Option<String>,
 }
 
 /// Drops a non-UUID saved id so one corrupt entry does not fail the whole load.
-fn lenient_session<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn lenient_session<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<SessionId>, D::Error> {
     let Some(raw) = Option::<Value>::deserialize(deserializer)? else {
@@ -181,7 +200,9 @@ pub mod methods {
     pub const PANE_SEND_KEYS: &str = "pane.send_keys";
     pub const PANE_RESIZE: &str = "pane.resize";
     pub const PANE_RENAME: &str = "pane.rename";
-    pub const PANE_SET_ARCHIVED: &str = "pane.set_archived";
+    pub const PANE_SET_SEEN: &str = "pane.set_seen";
+    pub const PANE_ARCHIVE: &str = "pane.archive";
+    pub const PANE_UNARCHIVE: &str = "pane.unarchive";
     pub const PANE_MOVE: &str = "pane.move";
     pub const PANE_FOCUS: &str = "pane.focus";
     pub const PANE_CLOSE: &str = "pane.close";
@@ -269,9 +290,16 @@ pub mod params {
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
-    pub struct SetArchivedParams {
+    pub struct SetSeenParams {
         pub pane: PaneId,
-        pub archived: bool,
+        pub seen: bool,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    pub struct UnarchivePaneParams {
+        pub pane: PaneId,
+        #[serde(default)]
+        pub shell: bool,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
