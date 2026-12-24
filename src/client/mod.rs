@@ -1,5 +1,6 @@
 //! The TUI: one client of the server, showing a pane list and the focused pane.
 
+mod hyperlinks;
 mod input;
 mod keybindings;
 mod render;
@@ -7,6 +8,7 @@ mod selection;
 mod view;
 
 use std::ffi::CStr;
+use std::io::Stdout;
 use std::io::Write;
 use std::io::stdout;
 use std::sync::Arc;
@@ -30,7 +32,10 @@ use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::event::PushKeyboardEnhancementFlags;
 use crossterm::event::{self};
 use crossterm::execute;
-use ratatui::DefaultTerminal;
+use crossterm::terminal::EnterAlternateScreen;
+use crossterm::terminal::disable_raw_mode;
+use crossterm::terminal::enable_raw_mode;
+use ratatui::Terminal;
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
 use serde::Serialize;
@@ -62,6 +67,8 @@ use crate::protocol::params::SetFolderCollapsedParams;
 use crate::protocol::params::SetSeenParams;
 use crate::protocol::params::UnarchivePaneParams;
 use crate::rpc::Connection;
+use hyperlinks::CloseHyperlink;
+use hyperlinks::HyperlinkBackend;
 use input::PaneInput;
 use keybindings::PrefixAction;
 use keybindings::ResizeAction;
@@ -86,6 +93,8 @@ const WHEEL_LINES: usize = 3;
 
 const TTY_BUF_LEN: usize = 1024;
 
+type ClientTerminal = Terminal<HyperlinkBackend<Stdout>>;
+
 pub async fn attach(sidebar_width: u16) -> Result<()> {
     // A pane's shell inherits the server's socket, so attaching from inside one
     // would render the TUI into itself.
@@ -96,7 +105,7 @@ pub async fn attach(sidebar_width: u16) -> Result<()> {
     let (conn, server_events) = Connection::connect_or_spawn().await?;
     conn.call(methods::EVENTS_SUBSCRIBE, ()).await?;
 
-    let mut terminal = ratatui::init();
+    let mut terminal = init_terminal()?;
     let _ = execute!(stdout(), EnableBracketedPaste, MouseReporting(true));
     // Lets the outer terminal (if it supports it) report modifiers on keys
     // like Enter that otherwise collapse to the same byte regardless of
@@ -114,7 +123,12 @@ pub async fn attach(sidebar_width: u16) -> Result<()> {
     if enhanced_keyboard {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(stdout(), MouseReporting(false), DisableBracketedPaste);
+    let _ = execute!(
+        stdout(),
+        CloseHyperlink,
+        MouseReporting(false),
+        DisableBracketedPaste
+    );
     ratatui::restore();
     result
 }
@@ -166,10 +180,11 @@ impl App {
 
     async fn run(
         mut self,
-        terminal: &mut DefaultTerminal,
+        terminal: &mut ClientTerminal,
         mut server_events: mpsc::UnboundedReceiver<Event>,
     ) -> Result<()> {
         let mut terminal_events = spawn_terminal_reader();
+        let links = terminal.backend().link_buffer();
         let size = terminal.size()?;
         self.screen_area = Rect::new(0, 0, size.width, size.height);
         self.relayout();
@@ -182,7 +197,11 @@ impl App {
                 self.refresh_screen().await;
             }
             self.sync_focus().await;
-            terminal.draw(|frame| render::render(frame, &self.view, SystemTime::now()))?;
+            terminal.draw(|frame| {
+                links.render_frame(frame, |frame, grid| {
+                    render::render(frame, &self.view, SystemTime::now(), grid);
+                });
+            })?;
 
             // Redraws periodically so status icons animate and durations keep
             // counting.
@@ -894,6 +913,27 @@ impl App {
             .is_ok()
         {
             self.reported_focus = Some(self.view.focused);
+        }
+    }
+}
+
+fn init_terminal() -> Result<ClientTerminal> {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(stdout(), CloseHyperlink);
+        ratatui::restore();
+        hook(info);
+    }));
+    enable_raw_mode()?;
+    if let Err(err) = execute!(stdout(), EnterAlternateScreen) {
+        let _ = disable_raw_mode();
+        return Err(err.into());
+    }
+    match Terminal::new(HyperlinkBackend::new(stdout())) {
+        Ok(terminal) => Ok(terminal),
+        Err(err) => {
+            ratatui::restore();
+            Err(err.into())
         }
     }
 }

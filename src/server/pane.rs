@@ -123,6 +123,10 @@ impl vt100::Callbacks for TerminalCallbacks {
             (None, None, 'n', 5) => self.replies.extend(b"\x1b[0n"),
             // Primary device attributes: claim a VT220-class terminal.
             (None, None, 'c', 0) => self.replies.extend(b"\x1b[?62;22c"),
+            // XTVERSION: terminal name and version.
+            (Some(b'>'), None, 'q', 0) => self
+                .replies
+                .extend(concat!("\x1bP>|aterm ", env!("CARGO_PKG_VERSION"), "\x1b\\").as_bytes()),
             // DEC synchronized output (mode 2026).
             (Some(b'?'), None, 'h', 2026) => self.sync_active = true,
             (Some(b'?'), None, 'l', 2026) => self.sync_active = false,
@@ -500,6 +504,9 @@ impl PaneRuntime {
         }
         command.cwd(spec.cwd);
         command.env("TERM", "xterm-256color");
+        if std::env::var_os("FORCE_HYPERLINK").is_none() {
+            command.env("FORCE_HYPERLINK", "1");
+        }
         command.env("ATERM_PANE", spec.id.to_string());
         command.env("ATERM_SOCKET", &spec.socket);
 
@@ -1143,6 +1150,14 @@ mod tests {
         let replies = terminal.process(b"\x1b[3;5Hhi\x1b[6n");
         assert_eq!(replies, b"\x1b[3;7R");
         assert!(terminal.text().contains("hi"));
+    }
+
+    #[test]
+    fn answers_xtversion_queries() {
+        let terminal = Terminal::new(10, 40);
+        let expected = format!("\x1bP>|aterm {}\x1b\\", env!("CARGO_PKG_VERSION"));
+        let replies = terminal.process(b"\x1b[>0q\x1b[>q\x1b[>1q");
+        assert_eq!(replies, format!("{expected}{expected}").into_bytes());
     }
 
     #[test]
