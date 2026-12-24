@@ -830,8 +830,11 @@ impl App {
 
     async fn refresh_screen(&mut self) {
         self.screen_dirty = false;
-        let (rows, cols) = (self.pane_area.height.max(1), self.pane_area.width.max(1));
-        let mut screen = vt100::Parser::new(rows, cols, 0);
+        let mut screen = vt100::Parser::new(
+            crate::non_zero(self.pane_area.height),
+            crate::non_zero(self.pane_area.width),
+            0,
+        );
         let pane = self.view.focused;
         if self.focused_is_archived() {
             self.view.screen = screen;

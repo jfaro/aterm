@@ -19,8 +19,6 @@ use ratatui::widgets::BorderType;
 use ratatui::widgets::Borders;
 use ratatui::widgets::Clear;
 use ratatui::widgets::Paragraph;
-use tui_term::widget::Cursor;
-use tui_term::widget::PseudoTerminal;
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
@@ -496,9 +494,7 @@ fn render_pane(frame: &mut Frame, area: Rect, view: &View) {
     }
 
     let screen = view.screen.screen();
-    let mut cursor = Cursor::default();
-    cursor.hide();
-    frame.render_widget(PseudoTerminal::new(screen).cursor(cursor), area);
+    render_screen(frame, area, screen);
     if let Some(selection) = view.selection {
         highlight_selection(frame, area, selection);
     }
@@ -512,6 +508,53 @@ fn render_pane(frame: &mut Frame, area: Rect, view: &View) {
         if row < area.height && col < area.width {
             frame.set_cursor_position(Position::new(area.x + col, area.y + row));
         }
+    }
+}
+
+/// Draws `screen`'s visible cells into `area` without rendering a software cursor.
+fn render_screen(frame: &mut Frame, area: Rect, screen: &vt100::Screen) {
+    frame.render_widget(Clear, area);
+    let buffer = frame.buffer_mut();
+    for row in 0..area.height {
+        for col in 0..area.width {
+            let Some(screen_cell) = screen.cell(row, col) else {
+                continue;
+            };
+            let Some(buf_cell) = buffer.cell_mut(Position::new(area.x + col, area.y + row)) else {
+                continue;
+            };
+            let clipped_wide = screen_cell.is_wide() && col + 1 >= area.width;
+            if screen_cell.has_contents() && !clipped_wide {
+                buf_cell.set_symbol(screen_cell.contents());
+            }
+            let mut modifier = Modifier::empty();
+            if screen_cell.bold() {
+                modifier |= Modifier::BOLD;
+            }
+            if screen_cell.dim() {
+                modifier |= Modifier::DIM;
+            }
+            if screen_cell.italic() {
+                modifier |= Modifier::ITALIC;
+            }
+            if screen_cell.underline() {
+                modifier |= Modifier::UNDERLINED;
+            }
+            if screen_cell.inverse() {
+                modifier |= Modifier::REVERSED;
+            }
+            let fg = map_vt_color(screen_cell.fgcolor());
+            let bg = map_vt_color(screen_cell.bgcolor());
+            buf_cell.set_style(Style::reset().fg(fg).bg(bg).add_modifier(modifier));
+        }
+    }
+}
+
+fn map_vt_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
 }
 
@@ -1047,7 +1090,7 @@ mod tests {
         pane.resume_command = Some("opencode -s ses_da31779aeffeoahL7CeyadTFj8 --auto".into());
 
         let mut view = View::new(super::super::view::Sidebar::default());
-        view.screen = vt100::Parser::new(24, 110, 0);
+        view.screen = vt100::Parser::new(crate::non_zero(24), crate::non_zero(110), 0);
         view.screen.process(b"\x1b[4;6H");
         view.set_panes(vec![pane], vec![]);
 
@@ -1194,5 +1237,106 @@ mod tests {
                 "{expected:?} missing from:\n{screen}"
             );
         }
+    }
+
+    /// Verifies that direct vt100 rendering preserves RGB/indexed/default colors, SGR modifiers,
+    /// and wide characters without leaving stray diff cells on trailing columns.
+    #[test]
+    fn render_pane_draws_styles_colors_and_wide_chars_from_vt100_screen() {
+        let mut view = View::new(super::super::view::Sidebar::default());
+        view.set_panes(
+            vec![PaneInfo {
+                id: 1,
+                name: "p1".into(),
+                auto_named: true,
+                command: "sh".into(),
+                cwd: "/".into(),
+                rows: 4,
+                cols: 20,
+                agent: None,
+                status: AgentState::Unknown,
+                status_since: 0,
+                rule: None,
+                folder: None,
+                state: PaneState::Active,
+                agent_session: None,
+                agent_args: None,
+                resume_command: None,
+            }],
+            vec![],
+        );
+        view.screen = vt100::Parser::new(crate::non_zero(4), crate::non_zero(20), 0);
+        view.screen.process(
+            b"\x1b[38;2;12;34;56;48;2;78;90;123mR\
+              \x1b[0;38;5;196;48;5;21mI\
+              \x1b[0mP\r\n\
+              \x1b[1;3;4;7mB\x1b[0;2mD\x1b[0mN\r\n\
+              a\xe6\x9e\x84x",
+        );
+
+        let area = Rect::new(2, 1, 20, 4);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(24, 6)).unwrap();
+        terminal
+            .draw(|frame| render_pane(frame, area, &view))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let rgb = &buffer[(2, 1)];
+        assert_eq!(rgb.symbol(), "R");
+        assert_eq!(rgb.fg, Color::Rgb(12, 34, 56));
+        assert_eq!(rgb.bg, Color::Rgb(78, 90, 123));
+
+        let indexed = &buffer[(3, 1)];
+        assert_eq!(indexed.symbol(), "I");
+        assert_eq!(indexed.fg, Color::Indexed(196));
+        assert_eq!(indexed.bg, Color::Indexed(21));
+
+        let plain = &buffer[(4, 1)];
+        assert_eq!(plain.symbol(), "P");
+        assert_eq!(plain.fg, Color::Reset);
+        assert_eq!(plain.bg, Color::Reset);
+        assert_eq!(plain.modifier, Modifier::empty());
+
+        let styled = &buffer[(2, 2)];
+        assert_eq!(styled.symbol(), "B");
+        assert_eq!(
+            styled.modifier,
+            Modifier::BOLD | Modifier::ITALIC | Modifier::UNDERLINED | Modifier::REVERSED
+        );
+
+        let dim = &buffer[(3, 2)];
+        assert_eq!(dim.symbol(), "D");
+        assert_eq!(dim.modifier, Modifier::DIM);
+
+        let normal = &buffer[(4, 2)];
+        assert_eq!(normal.symbol(), "N");
+        assert_eq!(normal.modifier, Modifier::empty());
+
+        assert_eq!(buffer[(2, 3)].symbol(), "a");
+        assert_eq!(buffer[(3, 3)].symbol(), "构");
+        assert_eq!(buffer[(4, 3)].symbol(), " ");
+        assert_eq!(buffer[(5, 3)].symbol(), "x");
+
+        let empty = ratatui::buffer::Buffer::empty(buffer.area);
+        let wide_row_diff: Vec<(u16, &str)> = empty
+            .diff(buffer)
+            .into_iter()
+            .filter(|&(_, y, _)| y == 3)
+            .map(|(x, _, cell)| (x, cell.symbol()))
+            .collect();
+        assert_eq!(wide_row_diff, vec![(2, "a"), (3, "构"), (5, "x")]);
+
+        // A wide glyph at the rightmost column of a narrowed pane area must not
+        // overflow into column 0 of the next row during a resize race.
+        let narrowed = Rect::new(2, 1, 2, 4);
+        let mut narrow_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(4, 6)).unwrap();
+        narrow_term
+            .draw(|frame| render_pane(frame, narrowed, &view))
+            .unwrap();
+        let narrow_buf = narrow_term.backend().buffer();
+        assert_eq!(narrow_buf[(2, 3)].symbol(), "a");
+        assert_eq!(narrow_buf[(3, 3)].symbol(), " ");
     }
 }
