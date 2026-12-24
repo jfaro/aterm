@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub fn socket_path() -> PathBuf {
     match std::env::var_os("ATERM_SOCKET") {
         Some(path) => resolve_path(PathBuf::from(path)),
-        None => default_runtime_dir().join("aterm.sock"),
+        None => default_socket_path(),
     }
 }
 
@@ -26,14 +26,26 @@ pub fn opencode_registry_dir() -> PathBuf {
 }
 
 /// Path to the saved session (panes, folders), restored on server startup.
-/// Unlike the socket, this must survive a reboot, so it lives outside `/tmp`.
-/// `ATERM_SESSION_FILE` overrides the default, mainly for tests. Relative
-/// overrides are resolved against the current directory so an auto-spawned
-/// daemon (whose cwd is `/`) opens the same file.
+///
+/// The default server saves outside `/tmp` so sessions survive a reboot. A
+/// custom `ATERM_SOCKET` without `ATERM_SESSION_FILE` saves next to the socket
+/// so isolated/dev servers never load or overwrite the default session.
 pub fn session_path() -> PathBuf {
-    match std::env::var_os("ATERM_SESSION_FILE") {
-        Some(path) => resolve_path(PathBuf::from(path)),
-        None => default_state_dir().join("session.json"),
+    if let Some(path) = std::env::var_os("ATERM_SESSION_FILE") {
+        return resolve_path(PathBuf::from(path));
+    }
+    default_session_path(&socket_path())
+}
+
+fn default_socket_path() -> PathBuf {
+    default_runtime_dir().join("aterm.sock")
+}
+
+fn default_session_path(socket: &Path) -> PathBuf {
+    if socket == default_socket_path() {
+        default_state_dir().join("session.json")
+    } else {
+        socket.with_extension("session.json")
     }
 }
 
@@ -70,4 +82,21 @@ fn default_state_dir() -> PathBuf {
     }
     let home = std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
     home.join(".local/state/aterm")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_session_path_isolates_custom_sockets() {
+        assert_eq!(
+            default_session_path(&default_socket_path()),
+            default_state_dir().join("session.json")
+        );
+        assert_eq!(
+            default_session_path(Path::new("/tmp/aterm-dev/s.sock")),
+            PathBuf::from("/tmp/aterm-dev/s.session.json")
+        );
+    }
 }
