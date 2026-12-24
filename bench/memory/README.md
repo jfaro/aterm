@@ -6,8 +6,8 @@ server you are using.
 
 Each run opens 10 panes at 77x205 that replay `gen.py` output: 4 panes with
 10,000 scrollback lines and 6 smaller ones, 48,800 lines in total. It then
-archives 3 panes and closes 3. It prints the server's RSS after each step and the
-CPU time the server spent taking in the output.
+marks 3 panes seen, archives them, and closes 3 more. It prints the server's
+RSS after each step and the CPU time the server spent taking in the output.
 
 ## Run it
 
