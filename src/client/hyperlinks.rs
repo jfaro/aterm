@@ -391,9 +391,10 @@ mod tests {
             status_since: 0,
             rule: None,
             folder: None,
-            archived: false,
+            state: crate::protocol::PaneState::Active,
             agent_session: None,
             agent_args: None,
+            resume_command: None,
         }
     }
 

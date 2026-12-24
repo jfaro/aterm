@@ -21,6 +21,8 @@ use ratatui::widgets::BorderType;
 use ratatui::widgets::Borders;
 use ratatui::widgets::Clear;
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 use super::hyperlinks::LinkGrid;
 use super::hyperlinks::ResolvedLink;
@@ -33,10 +35,12 @@ use super::view::Row;
 use super::view::SidebarPosition;
 use super::view::View;
 use super::view::areas;
+use crate::agent::ResumeAction;
 use crate::detect::AgentState;
 use crate::protocol::FolderInfo;
 use crate::protocol::PaneId;
 use crate::protocol::PaneInfo;
+use crate::protocol::PaneState;
 use crate::protocol::unix_millis;
 
 /// Muted text and borders use this gray rather than the terminal's ANSI bright-
@@ -46,6 +50,19 @@ const MUTED: Color = Color::Rgb(120, 120, 120);
 /// Background tint for the sidebar's selected row, so the selection is
 /// visible at a glance rather than just the thin marker bar.
 const SELECTED_BG: Color = Color::Rgb(40, 48, 64);
+
+/// Subtle dark background for the single-line resume command strip on archived panes.
+const CMD_STRIP_BG: Color = Color::Rgb(18, 19, 23);
+
+/// Sidebar state legend shown in the help popup, paired with each icon's color.
+const PANE_STATE_HELP: &[(&str, Color, &str)] = &[
+    ("⠋", Color::Yellow, "working"),
+    ("●", Color::Red, "blocked (blinking)"),
+    ("●", Color::Green, "ready / idle"),
+    ("○", MUTED, "seen (cleared until next turn)"),
+    ("■", MUTED, "archived (stopped, zero RAM)"),
+    (">", MUTED, "shell"),
+];
 
 /// One-line summary for the status bar, built from [`PREFIX_BINDINGS`] so it can't drift
 /// from the actual keys. Shown only while the prefix key is held down, since
@@ -71,9 +88,14 @@ type HelpRow = (&'static str, &'static str);
 /// A help section's heading and rows.
 type HelpSection = (&'static str, Vec<HelpRow>);
 
-/// Sections of the help popup: a heading, then (keys, action) rows. Built from
-/// [`PREFIX_BINDINGS`] and [`RESIZE_BINDINGS`] so it can't drift from the actual keys.
-static HELP: LazyLock<Vec<HelpSection>> = LazyLock::new(|| {
+struct HelpContent {
+    prefix: HelpSection,
+    resize: HelpSection,
+}
+
+/// Keybinding sections of the help popup, built from [`PREFIX_BINDINGS`] and
+/// [`RESIZE_BINDINGS`] so they can't drift from the actual keys.
+static HELP: LazyLock<HelpContent> = LazyLock::new(|| {
     let prefix_rows = PREFIX_BINDINGS
         .iter()
         .filter(|b| !b.help_keys.is_empty())
@@ -85,7 +107,10 @@ static HELP: LazyLock<Vec<HelpSection>> = LazyLock::new(|| {
         .map(|b| (b.help_keys, b.help_desc))
         .collect();
     resize_rows.push(("any other key", "done"));
-    vec![("ctrl-b, then", prefix_rows), ("resize mode", resize_rows)]
+    HelpContent {
+        prefix: ("ctrl-b, then", prefix_rows),
+        resize: ("resize mode", resize_rows),
+    }
 });
 
 /// Draws `view` as of `now`, which dates the sidebar's status durations.
@@ -165,25 +190,63 @@ fn render_toast(frame: &mut Frame, area: Rect, text: &str, links: &mut LinkGrid)
 
 /// Draws [`HELP`] in a bordered popup centered on `area`, clipped if `area` is too small.
 fn render_help(frame: &mut Frame, area: Rect, links: &mut LinkGrid) {
-    let key_width = HELP
+    let key_width = [&HELP.prefix, &HELP.resize]
         .iter()
         .flat_map(|(_, rows)| rows.iter())
         .map(|(keys, _)| keys.chars().count())
         .max()
         .unwrap_or(0);
 
-    let mut lines = Vec::new();
-    for (index, (heading, rows)) in HELP.iter().enumerate() {
-        if index > 0 {
-            lines.push(Line::default());
-        }
-        lines.push(Line::from(Span::styled(*heading, Style::new().bold())));
-        for (keys, action) in rows.iter() {
-            lines.push(Line::from(vec![
+    let build_key_section = |(heading, rows): &HelpSection| -> Vec<Line<'static>> {
+        let mut out = vec![Line::from(Span::styled(*heading, Style::new().bold()))];
+        for (keys, action) in rows {
+            out.push(Line::from(vec![
                 Span::styled(format!("  {keys:<key_width$}  "), Style::new().cyan()),
                 Span::raw(*action),
             ]));
         }
+        out
+    };
+
+    let prefix_lines = build_key_section(&HELP.prefix);
+    let resize_lines = build_key_section(&HELP.resize);
+
+    let mut state_lines = vec![Line::from(Span::styled("pane states", Style::new().bold()))];
+    for &(icon, color, desc) in PANE_STATE_HELP {
+        state_lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!("{icon}  "), Style::new().fg(color)),
+            Span::raw(desc),
+        ]));
+    }
+
+    let resize_w = resize_lines.iter().map(Line::width).max().unwrap_or(0);
+    let state_w = state_lines.iter().map(Line::width).max().unwrap_or(0);
+    const COLUMN_GAP: usize = 3;
+    let side_by_side = (resize_w + COLUMN_GAP + state_w + 4) as u16 <= area.width;
+
+    let mut lines = prefix_lines;
+    lines.push(Line::default());
+    if side_by_side {
+        let rows = resize_lines.len().max(state_lines.len());
+        for i in 0..rows {
+            let mut spans = Vec::new();
+            if let Some(left) = resize_lines.get(i) {
+                let pad = resize_w.saturating_sub(left.width()) + COLUMN_GAP;
+                spans.extend(left.spans.iter().cloned());
+                spans.push(Span::raw(" ".repeat(pad)));
+            } else {
+                spans.push(Span::raw(" ".repeat(resize_w + COLUMN_GAP)));
+            }
+            if let Some(right) = state_lines.get(i) {
+                spans.extend(right.spans.iter().cloned());
+            }
+            lines.push(Line::from(spans));
+        }
+    } else {
+        lines.extend(resize_lines);
+        lines.push(Line::default());
+        lines.extend(state_lines);
     }
 
     let content_width = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
@@ -335,9 +398,9 @@ fn sidebar_row(
     width: u16,
     now_ms: u64,
 ) -> Line<'static> {
-    let (icon, color) = status_icon(pane.status, pane.archived, now_ms);
-    let label = match pane.status {
-        AgentState::Unknown => String::new(),
+    let (icon, color) = status_icon(pane.status, pane.state, now_ms);
+    let label = match (pane.state, pane.status) {
+        (PaneState::Archived, _) | (_, AgentState::Unknown) => String::new(),
         _ => format_elapsed(Duration::from_millis(
             now_ms.saturating_sub(pane.status_since),
         )),
@@ -354,10 +417,10 @@ fn sidebar_row(
         .chars()
         .take(name_width)
         .collect();
-    let row_style = if style.focused {
-        Style::new().add_modifier(Modifier::BOLD).bg(bg)
-    } else {
-        Style::new().bg(bg)
+    let row_style = match (style.focused, pane.state) {
+        (true, _) => Style::new().add_modifier(Modifier::BOLD).bg(bg),
+        (false, PaneState::Archived) => Style::new().fg(MUTED).bg(bg),
+        (false, _) => Style::new().bg(bg),
     };
 
     Line::from(vec![
@@ -384,13 +447,16 @@ pub fn is_animated(state: AgentState) -> bool {
     matches!(state, AgentState::Working | AgentState::Blocked)
 }
 
-/// One-column icon for `state`, animated off the wall clock so every pane in
-/// the same state moves in step. `archived` mutes only the calm states: an
-/// archived pane that starts working or blocks on a prompt still shows it.
-fn status_icon(state: AgentState, archived: bool, now_ms: u64) -> (&'static str, Color) {
+/// One-column icon for `status` and `pane_state`, animated off the wall clock
+/// so every pane in the same state moves in step. `Seen` mutes only the calm
+/// states; a seen pane that starts working or blocks still shows it.
+fn status_icon(status: AgentState, pane_state: PaneState, now_ms: u64) -> (&'static str, Color) {
+    if pane_state == PaneState::Archived {
+        return ("■", MUTED);
+    }
     let frame = now_ms / ANIMATION_FRAME.as_millis() as u64;
-    match state {
-        AgentState::Idle | AgentState::Unknown if archived => ("☾", MUTED),
+    match status {
+        AgentState::Idle | AgentState::Unknown if pane_state == PaneState::Seen => ("○", MUTED),
         AgentState::Working => (
             SPINNER[(frame % SPINNER.len() as u64) as usize],
             Color::Yellow,
@@ -398,7 +464,7 @@ fn status_icon(state: AgentState, archived: bool, now_ms: u64) -> (&'static str,
         AgentState::Blocked if (frame / BLINK_FRAMES).is_multiple_of(2) => ("●", Color::Red),
         AgentState::Blocked => ("○", Color::Red),
         AgentState::Idle => ("●", Color::Green),
-        AgentState::Unknown => ("○", MUTED),
+        AgentState::Unknown => (">", MUTED),
     }
 }
 
@@ -427,6 +493,14 @@ fn render_pane(frame: &mut Frame, area: Rect, view: &View, links: &mut LinkGrid)
         frame.render_widget(hint, middle);
         return;
     };
+
+    if let Some(pane) = view
+        .focused_pane()
+        .filter(|pane| pane.state == PaneState::Archived)
+    {
+        render_archived_pane(frame, area, pane);
+        return;
+    }
 
     let screen = view.screen.screen();
     let pane_id = view.screen_pane.unwrap_or(focused);
@@ -521,6 +595,175 @@ fn map_vt_color(color: vt100::Color) -> Color {
     }
 }
 
+/// Draws Layout 1C-2 for an archived pane: centered rounded card with metadata,
+/// an unbroken single-line `$ <resume_command>` strip, and action shortcuts.
+fn render_archived_pane(frame: &mut Frame, area: Rect, pane: &PaneInfo) {
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
+
+    let is_shell = ResumeAction::is_plain_shell(pane);
+    let resume_cmd = pane.resume_command.as_deref().unwrap_or(&pane.command);
+    let cwd = shorten_home(&pane.cwd);
+    let subtitle = "TUI closed · all resources released";
+    let cmd_raw = format!(" $ {resume_cmd} ");
+
+    let (meta_label, meta_value) = if !is_shell && let Some(agent) = &pane.agent {
+        ("agent  ", agent.as_str())
+    } else if is_shell {
+        ("type   ", "shell")
+    } else {
+        ("type   ", "command")
+    };
+    let meta_first = Line::from(vec![
+        Span::styled(meta_label, Style::new().fg(MUTED)),
+        Span::raw(meta_value),
+    ]);
+    let meta_cwd = Line::from(vec![
+        Span::styled("cwd    ", Style::new().fg(MUTED)),
+        Span::raw(cwd),
+    ]);
+
+    let mut action_spans = vec![
+        Span::styled("Enter", Style::new().fg(Color::Yellow).bold()),
+        Span::styled(" / ", Style::new().fg(MUTED)),
+        Span::styled("ctrl-b Z", Style::new().fg(Color::Yellow).bold()),
+        Span::styled(
+            if is_shell {
+                " reopen shell · "
+            } else {
+                " resume · "
+            },
+            Style::new().fg(MUTED),
+        ),
+        Span::styled("c", Style::new().fg(Color::Cyan).bold()),
+    ];
+    if is_shell {
+        action_spans.push(Span::styled(" copy", Style::new().fg(MUTED)));
+    } else {
+        action_spans.extend([
+            Span::styled(" copy · ", Style::new().fg(MUTED)),
+            Span::styled("s", Style::new().fg(Color::Cyan).bold()),
+            Span::styled(" shell", Style::new().fg(MUTED)),
+        ]);
+    }
+    let actions = Line::from(action_spans).centered();
+
+    let desired_inner = 46usize
+        .max(pane.name.width())
+        .max(subtitle.width())
+        .max(meta_first.width())
+        .max(meta_cwd.width())
+        .max(cmd_raw.width())
+        .max(actions.width());
+
+    let h_pad: u16 = if area.width >= 10 { 2 } else { 0 };
+    let card_w = (desired_inner as u16)
+        .saturating_add(2 + h_pad * 2)
+        .min(area.width);
+    let content_w = card_w.saturating_sub(2 + h_pad * 2) as usize;
+
+    let cmd_strip = fit_single_line(&cmd_raw, content_w);
+    let rule = "─".repeat(content_w);
+
+    let mut lines = Vec::with_capacity(13);
+    let roomy = area.height >= 15;
+    if roomy {
+        lines.push(Line::default());
+    }
+    lines.push(Line::from(Span::styled(pane.name.clone(), Style::new().bold())).centered());
+    lines.push(Line::from(Span::styled(subtitle, Style::new().fg(MUTED))).centered());
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(rule, Style::new().fg(MUTED))));
+    lines.push(Line::default());
+    lines.push(meta_first);
+    lines.push(meta_cwd);
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        cmd_strip,
+        Style::new().cyan().bg(CMD_STRIP_BG),
+    )));
+    lines.push(Line::default());
+    lines.push(actions);
+    if roomy {
+        lines.push(Line::default());
+    }
+
+    let card_h = (lines.len() as u16 + 2).min(area.height);
+    let card = Rect {
+        x: area.x + (area.width.saturating_sub(card_w)) / 2,
+        y: area.y + (area.height.saturating_sub(card_h)) / 2,
+        width: card_w,
+        height: card_h,
+    };
+
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(MUTED))
+        .title(Line::from(Span::styled(" ■ ARCHIVED ", Style::new().cyan().bold())).centered());
+    let inner = block.inner(card).inner(Margin::new(h_pad, 0));
+    frame.render_widget(block, card);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Replaces a leading `$HOME` prefix with `~` for compact display.
+fn shorten_home(path: &str) -> String {
+    let Ok(home) = std::env::var("HOME") else {
+        return path.to_owned();
+    };
+    let home = home.trim_end_matches('/');
+    if home.is_empty() {
+        return path.to_owned();
+    }
+    if path == home {
+        return "~".to_owned();
+    }
+    if let Some(rest) = path.strip_prefix(home)
+        && rest.starts_with('/')
+    {
+        return format!("~{rest}");
+    }
+    path.to_owned()
+}
+
+/// Fits `text` onto a single line of `width` display columns, replacing control
+/// characters with spaces and right-padding or clipping with `…` to exact `width`.
+fn fit_single_line(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let clean: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let text_w = clean.width();
+    if text_w <= width {
+        let mut out = String::with_capacity(clean.len() + (width - text_w));
+        out.push_str(&clean);
+        for _ in 0..(width - text_w) {
+            out.push(' ');
+        }
+        return out;
+    }
+    let limit = width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in clean.chars() {
+        let cw = ch.width().unwrap_or(0);
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    used += 1;
+    for _ in used..width {
+        out.push(' ');
+    }
+    out
+}
+
 /// Reverses the cells of `area` that `selection`, in `area`-relative cells, covers.
 fn highlight_selection(frame: &mut Frame, area: Rect, selection: Selection) {
     let buffer = frame.buffer_mut();
@@ -599,7 +842,20 @@ fn render_status_line(frame: &mut Frame, area: Rect, view: &View) {
                     ),
                     Style::new().black().on_yellow(),
                 )),
-                None => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
+                None => match view
+                    .focused_pane()
+                    .filter(|pane| pane.state == PaneState::Archived)
+                {
+                    Some(pane) => {
+                        let hint = if ResumeAction::is_plain_shell(pane) {
+                            " archived · Enter reopen shell · c copy · ctrl-b ? help"
+                        } else {
+                            " archived · Enter resume · c copy · s shell · ctrl-b ? help"
+                        };
+                        Line::from(Span::styled(hint, Style::new().fg(MUTED)))
+                    }
+                    None => Line::from(Span::styled(HELP_HINT, Style::new().fg(MUTED))),
+                },
             },
         },
     };
@@ -635,10 +891,13 @@ mod tests {
     #[test]
     fn help_lists_every_action_and_fits_tiny_screens() {
         let screen = draw_help(80, 30);
-        for (_, rows) in HELP.iter() {
+        for (_, rows) in [&HELP.prefix, &HELP.resize] {
             for (_, action) in rows.iter() {
                 assert!(screen.contains(action), "{action} missing from:\n{screen}");
             }
+        }
+        for &(_, _, desc) in PANE_STATE_HELP {
+            assert!(screen.contains(desc), "{desc} missing from:\n{screen}");
         }
         draw_help(3, 2);
     }
@@ -719,9 +978,10 @@ mod tests {
             status_since: 0,
             rule: None,
             folder,
-            archived: false,
+            state: PaneState::Active,
             agent_session: None,
             agent_args: None,
+            resume_command: None,
         };
         let folder = |id, name: &str| FolderInfo {
             id,
@@ -736,7 +996,7 @@ mod tests {
         view.cycle_focus(1);
 
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 6)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 7)).unwrap();
         terminal
             .draw(|frame| render_sidebar(frame, frame.area(), &view, 0))
             .unwrap();
@@ -750,49 +1010,71 @@ mod tests {
         assert_eq!(
             lines,
             [
-                " ○ 1 p1        │",
-                "▌▾ backend    2│",
-                "  ○ 2 p2       │",
-                "  ○ 3 p3       │",
-                " ▾ frontend   0│",
+                " > 1 p1        │",
                 "               │",
+                "▌▾ backend    2│",
+                "  > 2 p2       │",
+                "  > 3 p3       │",
+                "               │",
+                " ▾ frontend   0│",
             ]
         );
     }
 
-    #[test]
-    fn archived_mutes_idle_but_not_blocked() {
-        let pane = |id, status, archived| PaneInfo {
+    fn make_pane(id: u32, agent: Option<&str>, status: AgentState, state: PaneState) -> PaneInfo {
+        PaneInfo {
             id,
             name: format!("p{id}"),
             auto_named: true,
-            command: "claude".into(),
+            command: agent.unwrap_or("shell").into(),
             cwd: "/".into(),
-            rows: 1,
-            cols: 1,
-            agent: Some("claude".into()),
+            rows: 24,
+            cols: 80,
+            agent: agent.map(str::to_owned),
             status,
             status_since: 0,
             rule: None,
             folder: None,
-            archived,
+            state,
             agent_session: None,
             agent_args: None,
-        };
+            resume_command: None,
+        }
+    }
+
+    fn buffer_rows(backend: &ratatui::backend::TestBackend) -> Vec<String> {
+        let width = backend.buffer().area.width as usize;
+        backend
+            .buffer()
+            .content()
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn sidebar_renders_active_seen_blocked_shell_and_archived_icons() {
         let mut view = View::new(super::super::view::Sidebar::default());
         view.set_panes(
             vec![
-                pane(1, AgentState::Idle, false),
-                pane(2, AgentState::Idle, true),
-                pane(3, AgentState::Blocked, true),
+                make_pane(1, Some("claude"), AgentState::Idle, PaneState::Active),
+                make_pane(2, Some("claude"), AgentState::Idle, PaneState::Seen),
+                make_pane(3, Some("claude"), AgentState::Blocked, PaneState::Seen),
+                make_pane(4, None, AgentState::Unknown, PaneState::Active),
+                make_pane(
+                    5,
+                    Some("opencode"),
+                    AgentState::Unknown,
+                    PaneState::Archived,
+                ),
             ],
             vec![],
         );
 
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(16, 3)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 5)).unwrap();
         terminal
-            .draw(|frame| render_sidebar(frame, frame.area(), &view, 0))
+            .draw(|frame| render_sidebar(frame, frame.area(), &view, 5_000))
             .unwrap();
         let buffer = terminal.backend().buffer();
         let icon = |row| {
@@ -800,8 +1082,203 @@ mod tests {
             (cell.symbol().to_owned(), cell.fg)
         };
         assert_eq!(icon(0), ("●".to_owned(), Color::Green));
-        assert_eq!(icon(1), ("☾".to_owned(), MUTED));
+        assert_eq!(icon(1), ("○".to_owned(), MUTED));
         assert_eq!(icon(2), ("●".to_owned(), Color::Red));
+        assert_eq!(icon(3), (">".to_owned(), MUTED));
+        assert_eq!(icon(4), ("■".to_owned(), MUTED));
+
+        // Unfocused archived title is MUTED and has no elapsed timer.
+        assert_eq!(buffer[(3, 4)].fg, MUTED);
+        let rows = buffer_rows(terminal.backend());
+        assert!(
+            rows[0].contains("5s"),
+            "active idle should show timer: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[1].contains("5s"),
+            "seen idle should show timer: {:?}",
+            rows[1]
+        );
+        assert!(
+            !rows[4].contains("5s") && !rows[4].contains("0s"),
+            "archived pane must not show elapsed timer: {:?}",
+            rows[4]
+        );
+    }
+
+    #[test]
+    fn archived_agent_pane_renders_layout_1c2_and_hides_cursor() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/test".into());
+        let cwd = format!("{home}/sources/aterm");
+        let session = "ses_da31779aeffeoahL7CeyadTFj8"
+            .to_owned()
+            .try_into()
+            .unwrap();
+        let mut pane = make_pane(
+            1,
+            Some("opencode"),
+            AgentState::Unknown,
+            PaneState::Archived,
+        );
+        pane.name = "Fix auth bug".into();
+        pane.command = "opencode --auto".into();
+        pane.cwd = cwd;
+        pane.agent_session = Some(session);
+        pane.agent_args = Some(vec!["--auto".into()]);
+        pane.resume_command = Some("opencode -s ses_da31779aeffeoahL7CeyadTFj8 --auto".into());
+
+        let mut view = View::new(super::super::view::Sidebar::default());
+        view.screen = vt100::Parser::new(crate::non_zero(24), crate::non_zero(110), 0);
+        view.screen.process(b"\x1b[4;6H");
+        view.set_panes(vec![pane], vec![]);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 24)).unwrap();
+        // Put the backend cursor at a sentinel position so we can assert
+        // render_pane did NOT move/show it to the vt100 cursor at (5, 3).
+        terminal.set_cursor_position(Position::new(0, 0)).unwrap();
+        let mut links = LinkGrid::new(110, 24);
+        terminal
+            .draw(|frame| render_pane(frame, frame.area(), &view, &mut links))
+            .unwrap();
+        assert_eq!(
+            terminal.get_cursor_position().unwrap(),
+            Position::new(0, 0),
+            "cursor must remain hidden on archived pane"
+        );
+
+        let rows = buffer_rows(terminal.backend());
+        let screen = rows.join("\n");
+        for expected in [
+            "╭",
+            "╮",
+            "╰",
+            "╯",
+            "■ ARCHIVED",
+            "Fix auth bug",
+            "TUI closed · all resources released",
+            "agent",
+            "opencode",
+            "~/sources/aterm",
+            "Enter",
+            "ctrl-b Z",
+            "c copy",
+            "s shell",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "{expected:?} missing from:\n{screen}"
+            );
+        }
+
+        // Single-line unbroken resume command strip.
+        let expected_cmd = "$ opencode -s ses_da31779aeffeoahL7CeyadTFj8 --auto";
+        assert!(
+            rows.iter().any(|row| row.contains(expected_cmd)),
+            "expected unbroken single-line command {expected_cmd:?} in:\n{screen}"
+        );
+
+        // Top border `■ ARCHIVED` is cyan, and pane title is bold.
+        let buffer = terminal.backend().buffer();
+        let has_cyan_archived = (0..buffer.area.height).any(|y| {
+            (0..buffer.area.width)
+                .any(|x| buffer[(x, y)].symbol() == "■" && buffer[(x, y)].fg == Color::Cyan)
+        });
+        assert!(has_cyan_archived, "expected cyan ■ ARCHIVED badge");
+        let has_bold_title = (0..buffer.area.height).any(|y| {
+            rows[y as usize].contains("Fix auth bug")
+                && (0..buffer.area.width).any(|x| {
+                    buffer[(x, y)].symbol() == "F"
+                        && buffer[(x, y)].modifier.contains(Modifier::BOLD)
+                })
+        });
+        assert!(has_bold_title, "expected bold pane title");
+    }
+
+    #[test]
+    fn archived_plain_shell_pane_omits_agent_and_shell_shortcut() {
+        let mut pane = make_pane(1, None, AgentState::Unknown, PaneState::Archived);
+        pane.name = "shell".into();
+        pane.command = "shell".into();
+        pane.cwd = "/tmp".into();
+        pane.resume_command = Some("zsh".into());
+
+        let mut view = View::new(super::super::view::Sidebar::default());
+        view.set_panes(vec![pane], vec![]);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        let mut links = LinkGrid::new(90, 24);
+        terminal
+            .draw(|frame| render_pane(frame, frame.area(), &view, &mut links))
+            .unwrap();
+        let screen = buffer_rows(terminal.backend()).join("\n");
+        assert!(screen.contains("■ ARCHIVED"), "{screen}");
+        assert!(screen.contains("$ zsh"), "{screen}");
+        assert!(screen.contains("reopen shell"), "{screen}");
+        assert!(
+            !screen.contains("agent"),
+            "plain shell must omit agent row:\n{screen}"
+        );
+        assert!(
+            !screen.contains("s shell"),
+            "plain shell must omit s shell action:\n{screen}"
+        );
+
+        // Shell-launched non-resumable agent (e.g. codex) also shows type shell.
+        let mut codex = make_pane(2, Some("codex"), AgentState::Unknown, PaneState::Archived);
+        codex.name = "codex".into();
+        codex.command = "shell".into();
+        codex.cwd = "/tmp".into();
+        codex.resume_command = Some("zsh".into());
+        view.set_panes(vec![codex], vec![]);
+        let mut links = LinkGrid::new(90, 24);
+        terminal
+            .draw(|frame| render_pane(frame, frame.area(), &view, &mut links))
+            .unwrap();
+        let screen = buffer_rows(terminal.backend()).join("\n");
+        assert!(screen.contains("type   shell"), "{screen}");
+        assert!(
+            !screen.contains("agent  codex"),
+            "non-resumable shell agent must not show agent metadata:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn fit_single_line_sanitizes_control_chars_and_pads_wide_clips() {
+        let sanitized = fit_single_line("a\nb\rc\td", 10);
+        assert_eq!(sanitized, "a b c d   ");
+        assert_eq!(sanitized.width(), 10);
+
+        let clipped = fit_single_line("ab界界", 4);
+        assert_eq!(clipped, "ab… ");
+        assert_eq!(clipped.width(), 4);
+
+        let exact = fit_single_line("a界界", 4);
+        assert_eq!(exact, "a界…");
+        assert_eq!(exact.width(), 4);
+    }
+
+    #[test]
+    fn help_modal_includes_seen_archive_and_pane_states() {
+        let screen = draw_help(80, 30);
+        for expected in [
+            "seen",
+            "archive",
+            "pane states",
+            "working",
+            "blocked",
+            "ready / idle",
+            "○",
+            "■",
+            ">  shell",
+        ] {
+            assert!(
+                screen.contains(expected),
+                "{expected:?} missing from:\n{screen}"
+            );
+        }
     }
 
     /// Verifies that direct vt100 rendering preserves RGB/indexed/default colors, SGR modifiers,
@@ -823,9 +1300,10 @@ mod tests {
                 status_since: 0,
                 rule: None,
                 folder: None,
-                archived: false,
+                state: PaneState::Active,
                 agent_session: None,
                 agent_args: None,
+                resume_command: None,
             }],
             vec![],
         );
