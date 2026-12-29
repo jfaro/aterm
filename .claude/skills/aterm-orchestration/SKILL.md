@@ -104,7 +104,8 @@ aterm pane close 4
 
 - Everything here is also available as a socket API (NDJSON over
   `$ATERM_SOCKET`) if a raw script is more convenient than shelling out to
-  the CLI — see this repo's README for the method table.
+  the CLI — see `docs/socket-api.md` in the aterm repo for the
+  method table.
 - Don't spawn a pane for work you can just do yourself in-process; reach for
   this when the task is genuinely a separate, parallel, or long-running
   agent run (e.g. a background investigation, a second agent working a
