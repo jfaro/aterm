@@ -3,7 +3,7 @@ members = ["crates/vt100"]
 
 [package]
 name = "aterm"
-version = "0.1.18"
+version = "0.1.19"
 edition = "2024"
 
 [dependencies]
