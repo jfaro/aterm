@@ -866,6 +866,7 @@ mod tests {
             anchor: Position::new(3, 0),
             head: Position::new(1, 1),
             dragging: false,
+            moved: true,
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(8, 5)).unwrap();

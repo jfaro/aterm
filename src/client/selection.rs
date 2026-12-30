@@ -16,6 +16,9 @@ pub struct Selection {
 
     /// Whether the button is still held.
     pub dragging: bool,
+
+    /// Whether the pointer moved off `anchor` at any point during the drag.
+    pub moved: bool,
 }
 
 impl Selection {
@@ -24,6 +27,16 @@ impl Selection {
             anchor: at,
             head: at,
             dragging: true,
+            moved: false,
+        }
+    }
+
+    /// Moves `head` to a new cell, recording whether the drag left `anchor`
+    /// (including drags outside the pane that clamp back onto `anchor`).
+    pub fn update(&mut self, head: Position, left_anchor: bool) {
+        self.head = head;
+        if left_anchor || head != self.anchor {
+            self.moved = true;
         }
     }
 
@@ -86,7 +99,36 @@ mod tests {
             anchor: Position::new(anchor.0, anchor.1),
             head: Position::new(head.0, head.1),
             dragging: false,
+            moved: anchor != head,
         }
+    }
+
+    /// Verifies that a bare click keeps `moved` false while in-pane and out-of-pane drags set it.
+    #[test]
+    fn drag_tracking_distinguishes_bare_click_from_cancelled_and_clamped_drags() {
+        let anchor = Position::new(0, 4);
+        let mut s = Selection::start(anchor);
+        assert!(s.is_empty());
+        assert!(!s.moved);
+
+        s.update(anchor, false);
+        assert!(s.is_empty());
+        assert!(!s.moved);
+
+        s.update(Position::new(5, 4), true);
+        assert!(!s.is_empty());
+        assert!(s.moved);
+
+        s.update(anchor, false);
+        assert!(s.is_empty());
+        assert!(s.moved);
+
+        // Dragging out into the sidebar clamps `head` back to `anchor` at col 0,
+        // so `left_anchor` must still mark the gesture as moved.
+        let mut edge = Selection::start(anchor);
+        edge.update(anchor, true);
+        assert!(edge.is_empty());
+        assert!(edge.moved);
     }
 
     #[test]
