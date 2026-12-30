@@ -11,6 +11,7 @@ use unicode_width::UnicodeWidthChar;
 
 const SLAB_BYTES: usize = 64 * 1024;
 const ESC: u8 = 0x1b;
+const BEL: u8 = 0x07;
 
 pub struct History {
     slabs: VecDeque<String>,
@@ -93,32 +94,99 @@ impl History {
     }
 }
 
+/// Result of clipping a stored row to a target column width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clipped<'a> {
+    pub text: &'a str,
+    pub width: u16,
+    pub unclosed_hyperlink: bool,
+}
+
 /// Cuts a stored row down to `cols` columns, for a pane that has since narrowed.
-/// Returns the kept text and its width in columns.
-pub fn clip(text: &str, cols: u16) -> (&str, u16) {
+/// Skips zero-width CSI and OSC sequences and reports whether an OSC 8 hyperlink
+/// remains open at the cut point.
+pub fn clip(text: &str, cols: u16) -> Clipped<'_> {
     let cols = usize::from(cols);
     let bytes = text.as_bytes();
     let mut width = 0;
+    let mut in_hyperlink = false;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == ESC {
-            // A stored row only holds SGR sequences: ESC [ params m.
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                i += 1;
+            match bytes.get(i + 1) {
+                Some(b'[') => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != ESC && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && bytes[i] != ESC {
+                        i += 1;
+                    }
+                }
+                Some(b']') => {
+                    let (body, next) = scan_osc(bytes, i + 2);
+                    if let Some(body) = body
+                        && let Some(active) = osc8_hyperlink(body)
+                    {
+                        in_hyperlink = active;
+                    }
+                    i = next;
+                }
+                _ => {
+                    i += 1;
+                }
             }
-            i += 1;
             continue;
         }
-        let c = text[i..].chars().next().unwrap();
+        let Some(c) = text[i..].chars().next() else {
+            break;
+        };
         let w = c.width().unwrap_or(0);
         if width + w > cols {
-            return (&text[..i], width as u16);
+            return Clipped {
+                text: &text[..i],
+                width: width as u16,
+                unclosed_hyperlink: in_hyperlink,
+            };
         }
         width += w;
         i += c.len_utf8();
     }
-    (text, width as u16)
+    Clipped {
+        text,
+        width: width as u16,
+        unclosed_hyperlink: in_hyperlink,
+    }
+}
+
+/// Scans an OSC payload starting right after `ESC ]`, returning the body bytes
+/// when terminated by `BEL` or `ST` (`ESC \`) and the next index to resume at.
+fn scan_osc(bytes: &[u8], body_start: usize) -> (Option<&[u8]>, usize) {
+    let mut j = body_start;
+    while j < bytes.len() {
+        if bytes[j] == BEL {
+            return (Some(&bytes[body_start..j]), j + 1);
+        }
+        if bytes[j] == ESC {
+            if bytes.get(j + 1) == Some(&b'\\') {
+                return (Some(&bytes[body_start..j]), j + 2);
+            }
+            return (None, j);
+        }
+        j += 1;
+    }
+    (None, bytes.len())
+}
+
+/// Returns `Some(true)` if `body` opens an OSC 8 hyperlink, `Some(false)` if it
+/// closes one, and `None` for any other OSC command.
+fn osc8_hyperlink(body: &[u8]) -> Option<bool> {
+    let rest = body.strip_prefix(b"8;")?;
+    let has_uri = rest
+        .iter()
+        .position(|&b| b == b';')
+        .is_some_and(|semi| !rest[semi + 1..].is_empty());
+    Some(has_uri)
 }
 
 /// Finds `CSI 3 J` (erase saved lines), which vt100 handles without telling us,
@@ -214,10 +282,185 @@ mod tests {
 
     #[test]
     fn clips_by_columns_skipping_sgr_and_counting_wide_chars() {
-        assert_eq!(clip("\x1b[31mabc\x1b[m", 2), ("\x1b[31mab", 2));
-        assert_eq!(clip("a构b", 2), ("a", 1));
-        assert_eq!(clip("a构b", 3), ("a构", 3));
-        assert_eq!(clip("\x1b[1;38;5;196mhi", 10), ("\x1b[1;38;5;196mhi", 2));
+        assert_eq!(
+            clip("\x1b[31mabc\x1b[m", 2),
+            Clipped {
+                text: "\x1b[31mab",
+                width: 2,
+                unclosed_hyperlink: false,
+            }
+        );
+        assert_eq!(
+            clip("a构b", 2),
+            Clipped {
+                text: "a",
+                width: 1,
+                unclosed_hyperlink: false,
+            }
+        );
+        assert_eq!(
+            clip("a构b", 3),
+            Clipped {
+                text: "a构",
+                width: 3,
+                unclosed_hyperlink: false,
+            }
+        );
+        assert_eq!(
+            clip("\x1b[1;38;5;196mhi", 10),
+            Clipped {
+                text: "\x1b[1;38;5;196mhi",
+                width: 2,
+                unclosed_hyperlink: false,
+            }
+        );
+    }
+
+    #[test]
+    fn clips_osc8_hyperlinks_with_st_and_bel_without_counting_escape_width() {
+        let st_line = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
+        assert_eq!(
+            clip(st_line, 4),
+            Clipped {
+                text: st_line,
+                width: 4,
+                unclosed_hyperlink: false,
+            }
+        );
+
+        let bel_line = "\x1b]8;;https://example.com\x07link\x1b]8;;\x07";
+        assert_eq!(
+            clip(bel_line, 4),
+            Clipped {
+                text: bel_line,
+                width: 4,
+                unclosed_hyperlink: false,
+            }
+        );
+    }
+
+    #[test]
+    fn clips_mid_hyperlink_and_after_close() {
+        let line = "pre \x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\ post";
+
+        assert_eq!(
+            clip(line, 6),
+            Clipped {
+                text: "pre \x1b]8;;https://example.com\x1b\\cl",
+                width: 6,
+                unclosed_hyperlink: true,
+            }
+        );
+
+        assert_eq!(
+            clip(line, 9),
+            Clipped {
+                text: "pre \x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\",
+                width: 9,
+                unclosed_hyperlink: false,
+            }
+        );
+
+        assert_eq!(
+            clip(line, 11),
+            Clipped {
+                text: "pre \x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\ p",
+                width: 11,
+                unclosed_hyperlink: false,
+            }
+        );
+
+        let unclosed_row = "\x1b]8;;https://example.com\x1b\\dangling";
+        assert_eq!(
+            clip(unclosed_row, 20),
+            Clipped {
+                text: unclosed_row,
+                width: 8,
+                unclosed_hyperlink: true,
+            }
+        );
+    }
+
+    #[test]
+    fn handles_semicolons_inside_osc8_uri() {
+        let line = "\x1b]8;id=1;https://a.com/x;y=1\x1b\\click\x1b]8;;\x1b\\";
+
+        assert_eq!(
+            clip(line, 3),
+            Clipped {
+                text: "\x1b]8;id=1;https://a.com/x;y=1\x1b\\cli",
+                width: 3,
+                unclosed_hyperlink: true,
+            }
+        );
+
+        assert_eq!(
+            clip(line, 5),
+            Clipped {
+                text: line,
+                width: 5,
+                unclosed_hyperlink: false,
+            }
+        );
+    }
+
+    #[test]
+    fn clips_wide_char_at_boundary_inside_osc8_hyperlink() {
+        let line = "\x1b]8;;https://example.com\x1b\\a构b\x1b]8;;\x1b\\";
+
+        assert_eq!(
+            clip(line, 2),
+            Clipped {
+                text: "\x1b]8;;https://example.com\x1b\\a",
+                width: 1,
+                unclosed_hyperlink: true,
+            }
+        );
+
+        assert_eq!(
+            clip(line, 3),
+            Clipped {
+                text: "\x1b]8;;https://example.com\x1b\\a构",
+                width: 3,
+                unclosed_hyperlink: true,
+            }
+        );
+    }
+
+    #[test]
+    fn handles_malformed_escape_sequences_without_panicking() {
+        assert_eq!(
+            clip("ab\x1b[31", 10),
+            Clipped {
+                text: "ab\x1b[31",
+                width: 2,
+                unclosed_hyperlink: false,
+            }
+        );
+        assert_eq!(
+            clip("ab\x1b]8;;https://example.com", 10),
+            Clipped {
+                text: "ab\x1b]8;;https://example.com",
+                width: 2,
+                unclosed_hyperlink: false,
+            }
+        );
+        assert_eq!(
+            clip("\x1b]8;;unterminated\x1b[31mhi", 10),
+            Clipped {
+                text: "\x1b]8;;unterminated\x1b[31mhi",
+                width: 2,
+                unclosed_hyperlink: false,
+            }
+        );
+        assert_eq!(
+            clip("\x1b构\x1b", 10),
+            Clipped {
+                text: "\x1b构\x1b",
+                width: 2,
+                unclosed_hyperlink: false,
+            }
+        );
     }
 
     #[test]
